@@ -669,12 +669,84 @@ $PlatformRegistry = @(
 
 # ====================== HELPER FUNCTIONS ======================
 
+function Format-SafeDiagnosticUrl {
+    # Keeps useful endpoint context while removing credentials and URL tokens.
+    # A value that cannot be parsed safely is represented by a fixed marker.
+    param([AllowNull()][string]$Url)
+
+    $redactedMarker = '[URL REDACTED]'
+    try {
+        $parsed = $null
+        if ([string]::IsNullOrWhiteSpace($Url) -or
+            -not [System.Uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref]$parsed) -or
+            $parsed.Scheme -notin @('http', 'https') -or
+            [string]::IsNullOrWhiteSpace($parsed.Host)) {
+            return $redactedMarker
+        }
+
+        $hostName = $parsed.Host
+        if ($parsed.HostNameType -eq [System.UriHostNameType]::IPv6) {
+            $hostName = '[' + $hostName.Trim('[', ']') + ']'
+        }
+
+        $authority = $hostName
+        if (-not $parsed.IsDefaultPort) {
+            $authority += ':' + $parsed.Port
+        }
+
+        $path = $parsed.AbsolutePath
+        if ([string]::IsNullOrEmpty($path)) {
+            $path = '/'
+        }
+
+        return ('{0}://{1}{2}' -f $parsed.Scheme.ToLowerInvariant(), $authority, $path)
+    }
+    catch {
+        return $redactedMarker
+    }
+}
+
+function Protect-DiagnosticText {
+    # Redacts URLs embedded in error/output text as well as known source values.
+    # Any unexpected redaction failure returns a constant safe message.
+    param(
+        [AllowNull()][string]$Text,
+        [string[]]$KnownUrls = @()
+    )
+
+    if ($null -eq $Text) {
+        return ''
+    }
+
+    try {
+        $safeText = $Text
+        foreach ($knownUrl in $KnownUrls) {
+            if (-not [string]::IsNullOrEmpty($knownUrl) -and $knownUrl -match '^(?i)https?://') {
+                $safeText = $safeText.Replace($knownUrl, (Format-SafeDiagnosticUrl -Url $knownUrl))
+            }
+        }
+
+        $urlPattern = '(?i)https?://[^\s<>"''` ]+'
+        $matches = [System.Text.RegularExpressions.Regex]::Matches($safeText, $urlPattern)
+        for ($i = $matches.Count - 1; $i -ge 0; $i--) {
+            $match = $matches[$i]
+            $safeUrl = Format-SafeDiagnosticUrl -Url $match.Value
+            $safeText = $safeText.Remove($match.Index, $match.Length).Insert($match.Index, $safeUrl)
+        }
+
+        return $safeText
+    }
+    catch {
+        return '[DIAGNOSTIC TEXT REDACTED]'
+    }
+}
+
 function Write-Colored {
     param(
         [string]$Message,
         [string]$Color = $ColorInfo
     )
-    Write-Host $Message -ForegroundColor $Color
+    Write-Host (Protect-DiagnosticText -Text $Message) -ForegroundColor $Color
 }
 
 function Invoke-ExitPause {
@@ -988,16 +1060,20 @@ function Read-UrlListInteractive {
             try {
                 $fetched = Read-UrlsFromSource -Source $trimmed -Probe $probe
                 foreach ($f in $fetched) { [void]$lines.Add($f) }
-                Write-Colored ("  Loaded {0} token(s) from '{1}'." -f $fetched.Count, $trimmed) -Color $ColorMuted
+                $safeSource = Protect-DiagnosticText -Text $trimmed -KnownUrls @($trimmed)
+                Write-Colored ("  Loaded {0} token(s) from '{1}'." -f $fetched.Count, $safeSource) -Color $ColorMuted
                 continue
             }
             catch {
-                Write-Colored ("  Warning: {0}" -f $_.Exception.Message) -Color $ColorWarning
+                $safeError = Protect-DiagnosticText -Text $_.Exception.Message -KnownUrls @($trimmed)
+                Write-Colored ("  Warning: {0}" -f $safeError) -Color $ColorWarning
                 continue
             }
         }
         elseif ($probe.ShouldProbe -and $probe.Reason) {
-            Write-Colored ("  Warning: Remote URL '{0}' is not a valid batch source: {1}" -f $trimmed, $probe.Reason) -Color $ColorWarning
+            $safeSource = Protect-DiagnosticText -Text $trimmed -KnownUrls @($trimmed)
+            $safeReason = Protect-DiagnosticText -Text $probe.Reason -KnownUrls @($trimmed)
+            Write-Colored ("  Warning: Remote URL '{0}' is not a valid batch source: {1}" -f $safeSource, $safeReason) -Color $ColorWarning
             [void]$lines.Add($line)
             continue
         }
@@ -1194,7 +1270,8 @@ function Invoke-YtDlpDownload {
 
     & $Script:YtDlpExecutable @Arguments 2>&1 | ForEach-Object {
         $line = $_.ToString().Trim()
-        Write-Host $line
+        $knownUrl = if ($Arguments.Count -gt 0) { $Arguments[$Arguments.Count - 1] } else { $null }
+        Write-Host (Protect-DiagnosticText -Text $line -KnownUrls @($knownUrl))
 
         if ($line -match '\[download\].*Destination:\s*(.+)') {
             $videoFilePath = $matches[1].Trim()
@@ -1256,11 +1333,18 @@ function Write-Log {
         $logFile = Join-Path $Script:LogDir ("{0}.log" -f $now.ToString('yyyy-MM-dd'))
         $stamp   = $now.ToString('yyyy-MM-dd HH:mm:ss.fff')
         $ctx     = ''
+        $safeMessage = Protect-DiagnosticText -Text $Message
         if ($Context -and $Context.Count -gt 0) {
-            $parts = foreach ($k in $Context.Keys) { "$k=$($Context[$k])" }
+            $parts = foreach ($k in $Context.Keys) {
+                $value = $Context[$k]
+                if ($value -is [string]) {
+                    $value = Protect-DiagnosticText -Text $value
+                }
+                "$k=$value"
+            }
             $ctx = ' [' + ($parts -join ', ') + ']'
         }
-        $line = "{0} [{1}] [PID {2}] [v{3}] {4}{5}" -f $stamp, $Level, $PID, $ScriptVersion, $Message, $ctx
+        $line = "{0} [{1}] [PID {2}] [v{3}] {4}{5}" -f $stamp, $Level, $PID, $ScriptVersion, $safeMessage, $ctx
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         [System.IO.File]::AppendAllText($logFile, ($line + [Environment]::NewLine), $utf8NoBom)
     }
@@ -1412,15 +1496,17 @@ Write-Colored "Download folder: $DownloadPath`n" -Color $ColorInfo
 $rawUrlInput = [System.Collections.Generic.List[string]]::new()
 
 if ($InputFile) {
-    Write-Colored "Reading URLs from input file: $InputFile" -Color $ColorInfo
+    $safeInputFile = Protect-DiagnosticText -Text $InputFile -KnownUrls @($InputFile)
+    Write-Colored "Reading URLs from input file: $safeInputFile" -Color $ColorInfo
     try {
         $fileContent = Read-UrlsFromSource -Source $InputFile
         foreach ($f in $fileContent) { [void]$rawUrlInput.Add($f) }
-        Write-Log -Message 'Loaded URL list from -InputFile' -Context @{ source = $InputFile }
+        Write-Log -Message 'Loaded URL list from -InputFile' -Context @{ source = $safeInputFile }
     }
     catch {
-        Write-Colored "ERROR: Could not read -InputFile '$InputFile': $($_.Exception.Message)" -Color $ColorError
-        Write-Log -Level 'ERROR' -Message 'Failed to read -InputFile' -Context @{ source = $InputFile; error = $_.Exception.Message }
+        $safeInputError = Protect-DiagnosticText -Text $_.Exception.Message -KnownUrls @($InputFile)
+        Write-Colored "ERROR: Could not read -InputFile '$safeInputFile': $safeInputError" -Color $ColorError
+        Write-Log -Level 'ERROR' -Message 'Failed to read -InputFile' -Context @{ source = $safeInputFile; error = $safeInputError }
         Invoke-ExitPause -Seconds 3
         exit 1
     }
@@ -1434,16 +1520,20 @@ if ($Url -and $Url.Count -gt 0) {
             try {
                 $fetched = Read-UrlsFromSource -Source $trimmed -Probe $probe
                 foreach ($f in $fetched) { [void]$rawUrlInput.Add($f) }
-                Write-Log -Message 'Loaded URL list from -Url batch source' -Context @{ source = $trimmed }
+                $safeSource = Protect-DiagnosticText -Text $trimmed -KnownUrls @($trimmed)
+                Write-Log -Message 'Loaded URL list from -Url batch source' -Context @{ source = $safeSource }
                 continue
             }
             catch {
-                Write-Colored "Warning: $($_.Exception.Message)" -Color $ColorWarning
+                $safeError = Protect-DiagnosticText -Text $_.Exception.Message -KnownUrls @($trimmed)
+                Write-Colored "Warning: $safeError" -Color $ColorWarning
                 continue
             }
         }
         elseif ($probe.ShouldProbe -and $probe.Reason) {
-            Write-Colored ("Warning: Remote URL '{0}' is not a valid batch source: {1}" -f $trimmed, $probe.Reason) -Color $ColorWarning
+            $safeSource = Protect-DiagnosticText -Text $trimmed -KnownUrls @($trimmed)
+            $safeReason = Protect-DiagnosticText -Text $probe.Reason -KnownUrls @($trimmed)
+            Write-Colored ("Warning: Remote URL '{0}' is not a valid batch source: {1}" -f $safeSource, $safeReason) -Color $ColorWarning
             [void]$rawUrlInput.Add($u)
             continue
         }
@@ -1488,7 +1578,10 @@ foreach ($u in $allUrls) {
 
 if ($rejectedUrl.Count -gt 0) {
     Write-Colored "Skipping $($rejectedUrl.Count) invalid token(s):" -Color $ColorWarning
-    foreach ($r in $rejectedUrl) { Write-Colored "  $r" -Color $ColorWarning }
+    foreach ($r in $rejectedUrl) {
+        $safeRejectedUrl = Protect-DiagnosticText -Text $r -KnownUrls @($r)
+        Write-Colored "  $safeRejectedUrl" -Color $ColorWarning
+    }
 }
 
 if ($urlList.Count -eq 0) {
@@ -1515,12 +1608,13 @@ $index   = 0
 
 foreach ($currentUrl in $urlList) {
     $index++
+    $diagnosticUrl = Format-SafeDiagnosticUrl -Url $currentUrl
     $pct = [int](($index - 1) * 100 / [Math]::Max(1, $urlList.Count))
     Write-Progress -Id 1 -Activity 'Professional Video Downloader' `
-        -Status ("[{0}/{1}] {2}" -f $index, $urlList.Count, $currentUrl) `
+        -Status ("[{0}/{1}] {2}" -f $index, $urlList.Count, $diagnosticUrl) `
         -PercentComplete $pct
 
-    Write-Colored ("`n========== [{0}/{1}] {2} ==========" -f $index, $urlList.Count, $currentUrl) -Color $ColorInfo
+    Write-Colored ("`n========== [{0}/{1}] {2} ==========" -f $index, $urlList.Count, $diagnosticUrl) -Color $ColorInfo
 
     # Per-URL try/catch: one URL failing must never abort the batch.
     $result       = $null
@@ -1585,9 +1679,9 @@ foreach ($currentUrl in $urlList) {
         }
     }
     catch {
-        $caughtError = $_.Exception.Message
+        $caughtError = Protect-DiagnosticText -Text $_.Exception.Message -KnownUrls @($currentUrl)
         Write-Colored "`n❌ Unhandled error: $caughtError" -Color $ColorError
-        Write-Log -Level 'ERROR' -Message 'Per-URL exception' -Context @{ url = $currentUrl; error = $caughtError }
+        Write-Log -Level 'ERROR' -Message 'Per-URL exception' -Context @{ url = $diagnosticUrl; error = $caughtError }
     }
 
     if ($result -and $result.Success) {
@@ -1598,17 +1692,17 @@ foreach ($currentUrl in $urlList) {
         } else {
             Write-Colored "Saved to: $DownloadPath" -Color $ColorSuccess
         }
-        Write-Log -Message 'Download success' -Context @{ url = $currentUrl; file = $result.VideoFilePath }
+        Write-Log -Message 'Download success' -Context @{ url = $diagnosticUrl; file = $result.VideoFilePath }
     }
     else {
         $ec = if ($result) { $result.ExitCode } else { -1 }
         Write-Colored "`n❌ Download failed (yt-dlp exit code $ec)." -Color $ColorError
-        Write-Log -Level 'ERROR' -Message 'Download failed' -Context @{ url = $currentUrl; exit_code = $ec }
+        Write-Log -Level 'ERROR' -Message 'Download failed' -Context @{ url = $diagnosticUrl; exit_code = $ec }
     }
 
     [void]$summary.Add([pscustomobject]@{
         Index    = $index
-        Url      = $currentUrl
+        Url      = $diagnosticUrl
         Platform = if ($platformInfo) { $platformInfo.Name } else { 'Unknown' }
         Success  = [bool]($result -and $result.Success)
         ExitCode = if ($result) { $result.ExitCode } else { -1 }

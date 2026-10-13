@@ -273,6 +273,9 @@ $downloaderHelperCode = Import-DownloaderFunctions -ScriptPath $mainScriptPath -
     'Test-IsBatchSource',
     'Read-UrlsFromSource',
     'Build-YtDlpArgumentList',
+    'Invoke-YtDlpDownload',
+    'Format-SafeDiagnosticUrl',
+    'Protect-DiagnosticText',
     'Invoke-ExitPause',
     'Get-YtDlpVersionInfo',
     'Assert-YtDlpMinimumVersion',
@@ -802,6 +805,228 @@ function Invoke-ExitPauseScenario {
     }
 }
 
+function Assert-SyntheticMarkersAbsent {
+    param(
+        [Parameter(Mandatory)][string]$Text,
+        [Parameter(Mandatory)][string[]]$Markers,
+        [Parameter(Mandatory)][string]$Surface
+    )
+
+    foreach ($marker in $Markers) {
+        Assert-True (-not $Text.Contains($marker)) "$Surface exposed a synthetic private URL marker."
+    }
+}
+
+function Invoke-DiagnosticRedactionScenario {
+    $videoUrl = 'https://pvd-url-user-marker:pvd-url-pass-marker@media.example/private/video?token=pvd-query-marker#pvd-fragment-marker'
+    $sourceUrl = 'http://pvd-source-user-marker:pvd-source-pass-marker@127.0.0.1:1/list.txt?token=pvd-source-query-marker#pvd-source-fragment-marker'
+    $malformedUrl = 'https://pvd-malformed-user-marker:pvd-malformed-pass-marker@[invalid-host/path?token=pvd-malformed-query-marker#pvd-malformed-fragment-marker'
+    $markers = @(
+        'pvd-url-user-marker', 'pvd-url-pass-marker', 'pvd-query-marker', 'pvd-fragment-marker',
+        'pvd-source-user-marker', 'pvd-source-pass-marker', 'pvd-source-query-marker', 'pvd-source-fragment-marker',
+        'pvd-malformed-user-marker', 'pvd-malformed-pass-marker', 'pvd-malformed-query-marker', 'pvd-malformed-fragment-marker',
+        'pvd-child-query-marker', 'pvd-child-fragment-marker'
+    )
+
+    $safeUrl = Format-SafeDiagnosticUrl -Url $videoUrl
+    Assert-True ($safeUrl -eq 'https://media.example/private/video') 'Safe URL formatting should retain only scheme, host, and path.'
+    $safeMalformedUrl = Format-SafeDiagnosticUrl -Url $malformedUrl
+    Assert-True ($safeMalformedUrl -eq '[URL REDACTED]') 'Malformed URL formatting should return the fixed redacted marker.'
+    $safeMalformedText = Protect-DiagnosticText -Text ("Source: {0}" -f $malformedUrl) -KnownUrls @($malformedUrl)
+    Assert-SyntheticMarkersAbsent -Text $safeMalformedText -Markers $markers -Surface 'Malformed URL formatting'
+
+    $workspace = New-TestWorkspace
+    $environmentNames = @(
+        'LOCALAPPDATA', 'PATH', 'PVD_MAIN_SCRIPT', 'PVD_DOWNLOAD_PATH', 'PVD_TEST_CAPTURE',
+        'PVD_TEST_MODE', 'PVD_TEST_KIND', 'PVD_TEST_URL', 'PVD_TEST_INPUT_SOURCE', 'PVD_TEST_BATCH_BODY', 'PVD_TEST_PROGRESS'
+    )
+    $originalEnvironment = @{}
+    foreach ($name in $environmentNames) {
+        $originalEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+    }
+
+    try {
+        $binPath = Join-Path $workspace 'bin'
+        $statePath = Join-Path $workspace 'state'
+        $downloadPath = Join-Path $workspace 'downloads'
+        New-Item -ItemType Directory -Path $binPath, $statePath, $downloadPath -Force | Out-Null
+
+        $fakeDownloaderPath = Join-Path $binPath 'yt-dlp.cmd'
+        $fakeDownloaderLines = @(
+            '@echo off',
+            'if /i "%~1"=="--version" (',
+            '  echo 2099.12.31',
+            '  exit /b 0',
+            ')',
+            '>>"%PVD_TEST_CAPTURE%" echo %*',
+            'if /i "%PVD_TEST_MODE%"=="failure" (',
+            '  echo ERROR: https://child.example/private?token=pvd-child-query-marker#pvd-child-fragment-marker',
+            '  exit /b 7',
+            ')',
+            'echo [download] Destination: fake-video.mp4',
+            'exit /b 0'
+        )
+        Set-Content -LiteralPath $fakeDownloaderPath -Value $fakeDownloaderLines -Encoding Ascii
+
+        $launcherPath = Join-Path $workspace 'run-downloader.ps1'
+        $launcherText = @'
+[CmdletBinding()]
+param()
+
+function global:Invoke-PvdTestWebRequest {
+    [CmdletBinding()]
+    param(
+        [string]$Uri,
+        [hashtable]$Headers,
+        [switch]$UseBasicParsing,
+        [int]$TimeoutSec,
+        [int]$MaximumRedirection,
+        [string]$OutFile
+    )
+
+    if ($Uri -eq 'https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest') {
+        return [pscustomobject]@{
+            StatusCode = [int]200
+            Content = '{"tag_name":"2099.12.31","draft":false,"prerelease":false}'
+        }
+    }
+
+    if ($OutFile) {
+        [System.IO.File]::WriteAllText($OutFile, [string]$env:PVD_TEST_BATCH_BODY)
+        return [pscustomobject]@{
+            StatusCode = [int]200
+            ContentType = 'text/plain; charset=utf-8'
+            Headers = @{ 'Content-Type' = 'text/plain; charset=utf-8' }
+        }
+    }
+
+    throw 'Unexpected test web request.'
+}
+Set-Alias -Name Invoke-WebRequest -Value Invoke-PvdTestWebRequest -Scope Global -Force
+function global:Write-Progress {
+    param(
+        [int]$Id,
+        [string]$Activity,
+        [string]$Status,
+        [int]$PercentComplete,
+        [switch]$Completed
+    )
+
+    if ($Status) {
+        [System.IO.File]::AppendAllText($env:PVD_TEST_PROGRESS, ($Status + [Environment]::NewLine))
+    }
+}
+$ErrorActionPreference = 'Stop'
+
+if ($env:PVD_TEST_KIND -eq 'inputfile') {
+    & $env:PVD_MAIN_SCRIPT -InputFile $env:PVD_TEST_INPUT_SOURCE -DownloadPath $env:PVD_DOWNLOAD_PATH
+}
+else {
+    & $env:PVD_MAIN_SCRIPT -Url $env:PVD_TEST_URL -DownloadPath $env:PVD_DOWNLOAD_PATH
+}
+exit $LASTEXITCODE
+'@
+        Set-Content -LiteralPath $launcherPath -Value $launcherText -Encoding Ascii
+
+        $env:LOCALAPPDATA = $statePath
+        $env:PATH = $binPath + [System.IO.Path]::PathSeparator + $originalEnvironment['PATH']
+        $env:PVD_MAIN_SCRIPT = Join-Path $RootPath 'professional-video-downloader.ps1'
+        $env:PVD_DOWNLOAD_PATH = $downloadPath
+        $env:PVD_TEST_URL = $videoUrl
+        $env:PVD_TEST_INPUT_SOURCE = $sourceUrl
+        $env:PVD_TEST_BATCH_BODY = $videoUrl
+        $env:PVD_TEST_PROGRESS = Join-Path $workspace 'progress-capture.txt'
+
+        $hostExe = Get-PowerShellHost
+        $argumentCapture = Join-Path $workspace 'success-arguments.txt'
+        $env:PVD_TEST_CAPTURE = $argumentCapture
+        $env:PVD_TEST_MODE = 'success'
+        $env:PVD_TEST_KIND = 'url'
+        $successOutput = (& $hostExe -NoProfile -ExecutionPolicy Bypass -File $launcherPath 2>&1 | Out-String)
+        $successExitCode = $LASTEXITCODE
+        Assert-True ($successExitCode -eq 0) "Synthetic success run exited with code $successExitCode."
+        $successArguments = Get-Content -LiteralPath $argumentCapture -Raw -ErrorAction Stop
+        $forwardedSuccessUrlCount = [regex]::Matches($successArguments, [regex]::Escape($videoUrl)).Count
+        Assert-True ($forwardedSuccessUrlCount -eq 1) 'The exact synthetic URL should reach the fake downloader exactly once on success.'
+        Assert-True ($successOutput.Contains('https://media.example/private/video')) 'Success output should retain the safe host and path.'
+        Assert-True ($successOutput.Contains('Total: 1  |  Succeeded: 1  |  Failed: 0')) 'Success counts should remain unchanged.'
+        Assert-True ($successOutput.Contains("Saved to: $downloadPath")) 'Success output should retain the selected download path.'
+        Assert-SyntheticMarkersAbsent -Text $successOutput -Markers $markers -Surface 'Success console output'
+        $progressOutput = Get-Content -LiteralPath $env:PVD_TEST_PROGRESS -Raw -ErrorAction Stop
+        Assert-True ($progressOutput.Contains('https://media.example/private/video')) 'Progress should retain the safe target host and path.'
+        Assert-SyntheticMarkersAbsent -Text $progressOutput -Markers $markers -Surface 'Progress output'
+
+        $localBatchPath = Join-Path $workspace 'batch-list.txt'
+        Set-Content -LiteralPath $localBatchPath -Value $videoUrl -Encoding Ascii
+        $argumentCapture = Join-Path $workspace 'failure-arguments.txt'
+        $env:PVD_TEST_CAPTURE = $argumentCapture
+        $env:PVD_TEST_MODE = 'failure'
+        $env:PVD_TEST_KIND = 'inputfile'
+        $env:PVD_TEST_INPUT_SOURCE = $localBatchPath
+        $failureOutput = (& $hostExe -NoProfile -ExecutionPolicy Bypass -File $launcherPath 2>&1 | Out-String)
+        $failureExitCode = $LASTEXITCODE
+        Assert-True ($failureExitCode -eq 1) "Synthetic nonzero run should report one failure, got exit code $failureExitCode."
+        Assert-True (Test-Path -LiteralPath $argumentCapture) ("Synthetic local batch run did not invoke the fake downloader. Output: {0}" -f $failureOutput)
+        $failureArguments = Get-Content -LiteralPath $argumentCapture -Raw -ErrorAction Stop
+        $forwardedFailureUrlCount = [regex]::Matches($failureArguments, [regex]::Escape($videoUrl)).Count
+        Assert-True ($forwardedFailureUrlCount -eq 1) 'The exact synthetic URL from the local batch should reach the fake downloader exactly once.'
+        Assert-True ($failureOutput.Contains('Total: 1  |  Succeeded: 0  |  Failed: 1')) 'Failure counts should remain unchanged.'
+        Assert-True ($failureOutput.Contains('FAIL')) 'The result table should preserve the failure status.'
+        Assert-True ($failureOutput.Contains('https://child.example/private')) 'Child-process errors should retain the safe host and path.'
+        Assert-SyntheticMarkersAbsent -Text $failureOutput -Markers $markers -Surface 'Failure console output'
+
+        $env:PVD_TEST_MODE = 'success'
+        $env:PVD_TEST_KIND = 'inputfile'
+        $env:PVD_TEST_INPUT_SOURCE = $sourceUrl
+        $remoteSourceOutput = (& $hostExe -NoProfile -ExecutionPolicy Bypass -File $launcherPath 2>&1 | Out-String)
+        $remoteSourceExitCode = $LASTEXITCODE
+        Assert-True ($remoteSourceExitCode -eq 1) "Unreachable synthetic remote batch source should fail closed, got exit code $remoteSourceExitCode."
+        Assert-True ($remoteSourceOutput.Contains('http://127.0.0.1:1/list.txt')) 'Remote -InputFile output should retain the safe source host and path.'
+        Assert-SyntheticMarkersAbsent -Text $remoteSourceOutput -Markers $markers -Surface 'Remote -InputFile console output'
+
+        $executableVariable = Get-Variable -Name YtDlpExecutable -Scope Script -ErrorAction SilentlyContinue
+        $originalExecutable = if ($executableVariable) { $executableVariable.Value } else { $null }
+        $originalErrorActionPreference = $ErrorActionPreference
+        $Script:YtDlpExecutable = Join-Path $workspace 'missing-yt-dlp.exe'
+        $ErrorActionPreference = 'Stop'
+        $throwArguments = Build-YtDlpArgumentList -TargetUrl $videoUrl -OutputTemplate 'synthetic-output.%(ext)s' -AudioOnly $false -AllowPlaylist $false
+        $thrownProcessError = $null
+        try {
+            Invoke-YtDlpDownload -Arguments $throwArguments | Out-Null
+        }
+        catch {
+            $thrownProcessError = Protect-DiagnosticText -Text ("{0} {1}" -f $_.Exception.Message, $videoUrl) -KnownUrls @($videoUrl)
+        }
+        finally {
+            if ($executableVariable) {
+                $Script:YtDlpExecutable = $originalExecutable
+            }
+            else {
+                Remove-Variable -Name YtDlpExecutable -Scope Script -ErrorAction SilentlyContinue
+            }
+            $ErrorActionPreference = $originalErrorActionPreference
+        }
+        Assert-True (-not [string]::IsNullOrWhiteSpace($thrownProcessError)) 'A missing child executable should produce a handled process-launch error.'
+        Assert-True ($thrownProcessError.Contains('https://media.example/private/video')) 'The thrown-process diagnostic should retain the safe target host and path.'
+        Assert-SyntheticMarkersAbsent -Text $thrownProcessError -Markers $markers -Surface 'Thrown-process diagnostic'
+
+        $logDirectory = Join-Path (Join-Path (Join-Path $statePath 'myTech.Today') 'professional-video-downloader') 'logs'
+        $logFiles = @(Get-ChildItem -LiteralPath $logDirectory -Filter '*.log' -File -ErrorAction Stop)
+        Assert-True ($logFiles.Count -gt 0) 'The synthetic runs should write the normal daily log file.'
+        $allLogText = ($logFiles | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw }) -join "`n"
+        Assert-True ([regex]::IsMatch($allLogText, '(?m)^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} \[(INFO|WARN|ERROR|DEBUG)\] \[PID \d+\]')) 'Log timestamps and severity fields should retain their existing format.'
+        Assert-True ($allLogText.Contains('https://media.example/private/video')) 'Logs should retain the safe target host and path.'
+        Assert-True ($allLogText.Contains('http://127.0.0.1:1/list.txt')) 'Logs should retain the safe remote batch-source host and path.'
+        Assert-SyntheticMarkersAbsent -Text $allLogText -Markers $markers -Surface 'Daily log file'
+    }
+    finally {
+        foreach ($name in $environmentNames) {
+            [Environment]::SetEnvironmentVariable($name, $originalEnvironment[$name], 'Process')
+        }
+        Remove-TestWorkspace -Path $workspace
+    }
+}
+
 function Assert-StaticMetadata {
     $versionFilePath = Join-Path $RootPath 'VERSION'
     $mainScriptPath  = Join-Path $RootPath 'professional-video-downloader.ps1'
@@ -841,6 +1066,10 @@ function Assert-StaticMetadata {
 }
 
 Describe 'Downloader helpers' {
+    It 'redacts private URL values from console, progress, child output, and persistent logs' {
+        Invoke-DiagnosticRedactionScenario
+    }
+
     It 'covers URL validation and list expansion' {
         Invoke-UrlValidationScenario
     }
