@@ -3,7 +3,8 @@
 #  Professional Video Downloader - POSIX Installer (Linux / macOS / WSL)
 #  Idempotent dependency bootstrap: PowerShell 7+, yt-dlp, ffmpeg + ffprobe.
 #  Detects the platform package manager (apt, dnf, brew, snap, pacman, zypper)
-#  and installs only what is missing. Verifies each binary with --version,
+#  and installs only what is missing. Updates yt-dlp with -U, then verifies it,
+#  and verifies ffmpeg/ffprobe with --version,
 #  copies the runtime into the platform install root, then hands off to the
 #  installed professional-video-downloader.ps1 via pwsh.
 # ============================================================================

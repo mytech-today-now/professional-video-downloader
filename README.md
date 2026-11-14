@@ -73,7 +73,7 @@ path after reviewing its source.
    ```
 2. The installer detects `winget` / `Chocolatey` (bootstrapping Chocolatey if
    neither is present), then installs only the missing dependencies:
-   - **yt-dlp** (latest stable)
+   - **yt-dlp**, self-updated with `yt-dlp -U`
    - **ffmpeg + ffprobe**
    - **Python 3.10+** (only as a pip fallback for yt-dlp)
 3. The runtime files are copied to `%ProgramFiles%\myTech.Today\professional-video-downloader`.
@@ -159,7 +159,7 @@ via `-Url`, and queued.
 | `-AllowPlaylist`          | Download every entry of a playlist/channel URL (default downloads only the first item). |
 | `-CookiesFromBrowser <b>` | Reuse an existing browser session for login-gated content. `<b>`: `chrome`, `chromium`, `edge`, `firefox`, `brave`, `opera`, `vivaldi`, `safari`. |
 | `-Impersonate`            | Enable browser TLS impersonation from the first attempt (Cloudflare-protected sites). Requires recent yt-dlp with `curl_cffi`. |
-| `-SkipYtDlpLatestReleaseCheck` | Skip the GitHub latest-release lookup for this invocation after the installed stable version passes format and minimum-version checks. This option never updates yt-dlp. |
+| `-SkipYtDlpLatestReleaseCheck` | Deprecated compatibility switch. The downloader still runs `yt-dlp -U`. |
 | `-PauseOnExit`            | Opt in to the legacy 4-second exit pause for interactive console use. |
 | `-DownloadPath <path>`    | Override the system Downloads folder for this invocation only.                  |
 
@@ -199,75 +199,25 @@ via `-Url`, and queued.
 
 ---
 
-## yt-dlp Update Check
+## yt-dlp Self-Update
 
-Before processing URLs, the downloader checks the official GitHub latest stable
-release and verifies the version reported by the exact executable it will use.
-The response must contain a valid dated yt-dlp release tag and explicit draft
-and prerelease flags. It does not reinstall an already current stable release
-or downgrade a version newer than the advertised release. On Windows, an outdated
-installation is updated only when the executable resolves through the user's
-WinGet links directory and WinGet confirms the `yt-dlp.yt-dlp` package. The
-downloader requests that exact stable version and verifies the same executable
-path again before continuing.
+Before media processing, and before an installer copies or launches the
+downloader, the resolved yt-dlp executable is always invoked with exactly
+`-U`. The same executable is then queried with `--version` and checked against
+the configured minimum (`2024.01.01` for the downloader and `2026.08.19` for
+installers). The installed version does not decide whether `-U` runs.
 
-The updater does not replace Chocolatey, pip, virtual environment, or POSIX
-package-manager installations with a different distribution. If an outdated
-installation has another or unknown owner, the downloader stops before media
-processing. Update yt-dlp with the same package manager or Python interpreter
-that installed it, then rerun. The downloader does not upgrade Python. This
-avoids changing a Python runtime shared by other applications.
+yt-dlp documents `-U` for standalone release binaries. If it fails for a pip or
+package-manager installation, the downloader or installer stops and reports
+that the installation must be updated through its owning tool. For example,
+use `choco upgrade yt-dlp -y` only for a Chocolatey installation, or use the
+same Python interpreter that installed yt-dlp for pip. The repository does not
+switch installation owners automatically.
 
-Both installers also check the verified executable against GitHub's latest
-stable release before copying or launching the downloader. The Windows bootstrap
-updates only an executable verified as the per-user `yt-dlp.yt-dlp` WinGet
-package, then resolves and checks the executable again. If an older build belongs
-to Chocolatey, pip, a POSIX package manager, or an unknown owner, setup stops
-before publishing the runtime and tells you to update through that same owner.
-For example, use `choco upgrade yt-dlp -y` only when Chocolatey owns the
-executable; for pip, run `<same-python> -m pip install --upgrade yt-dlp` with the
-exact interpreter that installed it. On POSIX, use the owning package manager's
-update command. Do not switch package managers or Python interpreters.
-
-If WinGet cannot find its recorded package, repair or reinstall it with
-`winget install --id yt-dlp.yt-dlp --exact --source winget`, then rerun the
-installer. For a permission failure, retry the exact WinGet upgrade under the
-same user and scope:
-
-```powershell
-winget upgrade --id yt-dlp.yt-dlp --exact --version <required-version> --source winget --scope user
-```
-
-If an update fails after starting, the package may have changed even though the
-downloader runtime was not copied. Check `yt-dlp --version`, repair it through
-the same owner to the required stable release, and rerun setup. The installer
-does not roll back a package-manager update or replace the existing runtime on a
-readiness refusal.
-
-By default, the release check requires HTTPS access to the GitHub API on every
-invocation. If that check, the owner update, or post-update verification fails,
-the downloader stops and reports the reason instead of using an older
-executable.
-
-If GitHub access is temporarily unavailable or blocked by a managed network,
-you can explicitly skip only the latest-release lookup for one run:
-
-```powershell
-.\professional-video-downloader.ps1 -Url "https://example.com/video" -SkipYtDlpLatestReleaseCheck
-```
-
-The downloader still verifies the exact installed executable's version output,
-requires a stable version at or above its configured minimum (`2024.01.01`), and
-never updates yt-dlp on this path. It warns that release freshness was not
-checked. Passing the same switch to `install.bat` or `install.sh` skips only the
-installer's latest-release lookup; those installers still require stable
-yt-dlp `2026.08.19` or newer. Use this for managed networks only when an approved
-software-management process keeps yt-dlp current. After GitHub access is
-restored, rerun without `-SkipYtDlpLatestReleaseCheck` to resume the latest
-release check and any ownership-verified WinGet update.
+`-SkipYtDlpLatestReleaseCheck` remains accepted for compatibility and is
+deprecated. It does not skip the `yt-dlp -U` invocation.
 
 ---
-
 ## Troubleshooting
 
 | Symptom                                                | Likely cause / Fix                                                                                                                                                |
@@ -288,7 +238,7 @@ To enable verbose diagnostics, append `-Verbose` to any invocation.
 | Tool        | Minimum     | Purpose                                            |
 | ----------- | ----------- | -------------------------------------------------- |
 | PowerShell  | 5.1 (Win) / 7+ (Linux/macOS) | Script host                       |
-| yt-dlp      | Latest stable | Checked before media processing on every invocation |
+| yt-dlp      | 2024.01.01+ (downloader); 2026.08.19+ (installers) | `yt-dlp -U` before processing or runtime publication |
 | ffmpeg      | any recent  | Container muxing / remuxing                        |
 | ffprobe     | any recent  | Media inspection (shipped with ffmpeg)             |
 | Python      | 3.10+       | Needed by the installer's `pip` fallback; the downloader does not update Python |

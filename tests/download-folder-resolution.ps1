@@ -191,6 +191,10 @@ function New-TestYtDlpExecutable {
         $executablePath = Join-Path $binPath 'yt-dlp.cmd'
         $scriptText = @'
 @echo off
+if "%~1"=="-U" (
+  >>"%PVD_FAKE_YTDLP_LOG%" echo %*
+  exit /b 0
+)
 if "%~1"=="--version" (
   >>"%PVD_FAKE_YTDLP_LOG%" echo %*
   echo %PVD_FAKE_YTDLP_VERSION%
@@ -205,6 +209,10 @@ exit /b 0
         $executablePath = Join-Path $binPath 'yt-dlp'
         $scriptText = @'
 #!/usr/bin/env pwsh
+if ($args -contains '-U') {
+    Add-Content -LiteralPath $env:PVD_FAKE_YTDLP_LOG -Value ($args -join ' ') -Encoding Ascii
+    exit 0
+}
 if ($args -contains '--version') {
     Add-Content -LiteralPath $env:PVD_FAKE_YTDLP_LOG -Value ($args -join ' ') -Encoding Ascii
     [Console]::WriteLine($env:PVD_FAKE_YTDLP_VERSION)
@@ -282,9 +290,6 @@ function global:New-Object {
 function global:Invoke-WebRequest {
     [CmdletBinding()]
     param([string]$Uri, [hashtable]$Headers, [int]$TimeoutSec, [int]$MaximumRedirection, [switch]$UseBasicParsing)
-    if ($Uri -eq 'https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest') {
-        return [pscustomobject]@{ StatusCode = 200; Content = '{"tag_name":"2026.08.19","draft":false,"prerelease":false}' }
-    }
     throw ("Unexpected network request: {0}" -f $Uri)
 }
 & '__SCRIPT__' -Url @('__URL__') __DOWNLOADARG__

@@ -106,22 +106,27 @@ log_call() {
 }
 
 write_ytdlp_shim() {
-    cat > "${PVD_BIN_DIR}/yt-dlp" <<'EOF'
+    cat > "$PVD_BIN_DIR/yt-dlp" <<'EOF'
 #!/usr/bin/env sh
 set -eu
-case "${1:-}" in
+if [ -n "$PVD_CALL_LOG" ]; then
+    printf 'yt-dlp %s\n' "$*" >> "$PVD_CALL_LOG"
+fi
+case "$1" in
+    -U)
+        exit "$PVD_YTDLP_UPDATE_EXIT"
+        ;;
     --version)
-        printf '%s\n' "${PVD_YTDLP_VERSION:-yt-dlp 2026.08.19}"
+        printf '%s\n' "$PVD_YTDLP_VERSION"
         ;;
     *)
-        printf '%s\n' "${PVD_YTDLP_VERSION:-yt-dlp 2026.08.19}"
+        printf '%s\n' "$PVD_YTDLP_VERSION"
         ;;
 esac
 exit 0
 EOF
-    chmod +x "${PVD_BIN_DIR}/yt-dlp"
+    chmod +x "$PVD_BIN_DIR/yt-dlp"
 }
-
 write_ffmpeg_shims() {
     cat > "${PVD_BIN_DIR}/ffmpeg" <<'EOF'
 #!/usr/bin/env sh
@@ -172,17 +177,6 @@ case "$cmd" in
         ;;
     pwsh)
         log_call "$@"
-        if [ "${4:-}" = "-Command" ]; then
-            case "$*" in
-                *api.github.com/repos/yt-dlp/yt-dlp/releases/latest*)
-                    if [ "${PVD_LATEST_YTDLP_QUERY_EXIT:-0}" -ne 0 ]; then
-                        exit "${PVD_LATEST_YTDLP_QUERY_EXIT}"
-                    fi
-                    printf '%s\n' "${PVD_LATEST_YTDLP_TAG:-2026.08.19}"
-                    exit 0
-                    ;;
-            esac
-        fi
         if [ "${2:-}" = "-Command" ]; then
             printf '%s\n' "${PVD_PWSH_VERSION:-7.4.0}"
             exit 0
@@ -364,6 +358,8 @@ function Invoke-InstallerRun {
     $posixBin = $Environment['PVD_BIN_DIR']
     $runnerPath = Join-Path $Workspace 'runner.sh'
     $posixRunner = Convert-ToGitBashPath -Path $runnerPath
+    $runnerExitCodePath = Join-Path $Workspace 'runner-exit-code.txt'
+    $posixRunnerExitCodePath = Convert-ToGitBashPath -Path $runnerExitCodePath
     $stdoutPath = Join-Path $Workspace 'stdout.log'
     $stderrPath = Join-Path $Workspace 'stderr.log'
 
@@ -385,16 +381,27 @@ export PVD_UID="__UID__"
 export PVD_UNAME="__UNAME__"
 export PVD_PWSH_VERSION="__PWSH__"
 export PVD_YTDLP_VERSION="__YTDLP__"
-export PVD_LATEST_YTDLP_TAG="__LATEST_YTDLP__"
-export PVD_LATEST_YTDLP_QUERY_EXIT="__LATEST_QUERY_EXIT__"
+export PVD_YTDLP_UPDATE_EXIT="__UPDATE_EXIT__"
 export PVD_FORWARD_SKIP="__FORWARD_SKIP__"
+export PVD_RUNNER_EXIT_CODE_FILE="__EXIT_CODE_FILE__"
 export PVD_FFMPEG_VERSION="__FFMPEG__"
 export PVD_FFPROBE_VERSION="__FFPROBE__"
 
 if [ "$PVD_FORWARD_SKIP" = "1" ]; then
-    exec /usr/bin/sh "__INSTALL__" -SkipYtDlpLatestReleaseCheck
+    if /usr/bin/sh "__INSTALL__" -SkipYtDlpLatestReleaseCheck; then
+        status=0
+    else
+        status=$?
+    fi
+else
+    if /usr/bin/sh "__INSTALL__"; then
+        status=0
+    else
+        status=$?
+    fi
 fi
-exec /usr/bin/sh "__INSTALL__"
+printf '%s\n' "$status" > "$PVD_RUNNER_EXIT_CODE_FILE"
+exit "$status"
 '@
         $runner = $runner.Replace('__BIN__', $posixBin)
         $runner = $runner.Replace('__CALLLOG__', $Environment['PVD_CALL_LOG'])
@@ -402,9 +409,9 @@ exec /usr/bin/sh "__INSTALL__"
         $runner = $runner.Replace('__UNAME__', $Environment['PVD_UNAME'])
         $runner = $runner.Replace('__PWSH__', $Environment['PVD_PWSH_VERSION'])
         $runner = $runner.Replace('__YTDLP__', $Environment['PVD_YTDLP_VERSION'])
-        $runner = $runner.Replace('__LATEST_YTDLP__', $Environment['PVD_LATEST_YTDLP_TAG'])
-        $runner = $runner.Replace('__LATEST_QUERY_EXIT__', $Environment['PVD_LATEST_YTDLP_QUERY_EXIT'])
+        $runner = $runner.Replace('__UPDATE_EXIT__', $Environment['PVD_YTDLP_UPDATE_EXIT'])
         $runner = $runner.Replace('__FORWARD_SKIP__', $Environment['PVD_FORWARD_SKIP'])
+        $runner = $runner.Replace('__EXIT_CODE_FILE__', $posixRunnerExitCodePath)
         $runner = $runner.Replace('__FFMPEG__', $Environment['PVD_FFMPEG_VERSION'])
         $runner = $runner.Replace('__FFPROBE__', $Environment['PVD_FFPROBE_VERSION'])
         $runner = $runner.Replace('__INSTALL__', $posixScript)
@@ -426,7 +433,16 @@ exec /usr/bin/sh "__INSTALL__"
         }
 
         $exitCode = $proc.ExitCode
-        if ($null -eq $exitCode -or $exitCode -eq '') {
+        if (Test-Path -LiteralPath $runnerExitCodePath) {
+            $runnerExitText = (Get-Content -LiteralPath $runnerExitCodePath -Raw -ErrorAction Stop).Trim()
+            if ($runnerExitText -match '^\d+$') {
+                $exitCode = [int]$runnerExitText
+            }
+            else {
+                throw "Installer runner recorded an invalid shell exit code: $runnerExitText"
+            }
+        }
+        elseif ($null -eq $exitCode -or $exitCode -eq '') {
             $exitCode = 0
         }
 
@@ -486,8 +502,7 @@ function New-InstallerScenario {
         PVD_UNAME = $Uname
         PVD_PWSH_VERSION = '7.4.0'
         PVD_YTDLP_VERSION = 'yt-dlp 2026.08.19'
-        PVD_LATEST_YTDLP_TAG = '2026.08.19'
-        PVD_LATEST_YTDLP_QUERY_EXIT = '0'
+        PVD_YTDLP_UPDATE_EXIT = '0'
         PVD_FORWARD_SKIP = '0'
         PVD_FFMPEG_VERSION = 'ffmpeg version 7.1'
         PVD_FFPROBE_VERSION = 'ffprobe version 7.1'
@@ -549,8 +564,9 @@ function Assert-PositivePackageManagerRun {
     Assert-True ($Output -match 'ffmpeg\s+-> ffmpeg version 7\.1') 'ffmpeg version check was missing.'
     Assert-True ($Output -match 'ffprobe\s+-> ffprobe version 7\.1') 'ffprobe version check was missing.'
     Assert-True ($Output -match 'Launching Professional Video Downloader') 'Installer did not reach the launch step.'
-    Assert-True ($CallLog -match [regex]::Escape("$CommandName update")) "Did not call $CommandName update.`n$CallLog"
-    Assert-True ($CallLog -match [regex]::Escape($ytDlpInstallPattern)) "Did not call $ytDlpInstallPattern.`n$CallLog"
+    Assert-True ($CallLog -match [regex]::Escape("$CommandName update")) "Did not call $CommandName update."
+    Assert-True ($CallLog -match '(?m)^yt-dlp -U$') 'POSIX installer did not run yt-dlp with exactly -U.'
+    Assert-True ($CallLog -match [regex]::Escape($ytDlpInstallPattern)) "Did not call $ytDlpInstallPattern. $CallLog"
     Assert-True ($CallLog -match [regex]::Escape($ffmpegInstallPattern)) "Did not call $ffmpegInstallPattern.`n$CallLog"
     Assert-True ($CallLog -match 'pwsh -NoProfile -Command') 'PowerShell version check was not recorded.'
     Assert-True ($CallLog -match [regex]::Escape("pwsh -NoProfile -ExecutionPolicy Bypass -File $installedPs1Path")) 'Final launch handoff did not target the installed runtime script.'
@@ -630,8 +646,7 @@ function Invoke-YtDlpVersionGateScenario {
         [Parameter(Mandatory)][string]$VersionText,
         [Parameter(Mandatory)][bool]$ShouldPass,
         [Parameter(Mandatory)][string]$ScenarioName,
-        [string]$LatestTag = '2026.08.19',
-        [int]$LatestQueryExitCode = 0,
+        [int]$UpdateExitCode = 0,
         [switch]$SkipLatestReleaseCheck
     )
 
@@ -641,20 +656,23 @@ function Invoke-YtDlpVersionGateScenario {
             PVD_APT_UPDATE_EXIT = '0'
             PVD_APT_YTDLP_EXIT = '0'
             PVD_YTDLP_VERSION = $VersionText
-            PVD_LATEST_YTDLP_TAG = $LatestTag
-            PVD_LATEST_YTDLP_QUERY_EXIT = [string]$LatestQueryExitCode
+            PVD_YTDLP_UPDATE_EXIT = [string]$UpdateExitCode
             PVD_FORWARD_SKIP = if ($SkipLatestReleaseCheck) { '1' } else { '0' }
             PVD_PREPOPULATE_INSTALL_ROOT = if (-not $ShouldPass) { '1' } else { '0' }
         }
 
+        Assert-True ($result.CallLog -match '(?m)^yt-dlp -U$') "$ScenarioName did not invoke yt-dlp with exactly -U. $($result.CallLog)"
         if ($ShouldPass) {
-            Assert-True ($result.ExitCode -eq 0) "$ScenarioName should pass the yt-dlp version gate.`n$($result.Output)"
-            Assert-True ($result.Output -match [regex]::Escape("yt-dlp installed: $VersionText")) "$ScenarioName did not report the supported yt-dlp version."
+            Assert-True ($result.ExitCode -eq 0) "$ScenarioName should pass the yt-dlp version gate. $($result.Output)"
+            Assert-True ($result.Output -match [regex]::Escape("yt-dlp installed: $VersionText")) "$ScenarioName did not report the post-update yt-dlp version."
             Assert-True ($result.Output -match 'Launching Professional Video Downloader') "$ScenarioName did not continue through runtime installation."
+            if ($SkipLatestReleaseCheck) {
+                Assert-True ($result.Output -match 'deprecated and ignored') 'The compatibility switch was not reported as ignored.'
+            }
         }
         else {
-            Assert-True ($result.ExitCode -ne 0) "$ScenarioName should fail the yt-dlp version gate."
-            Assert-True ($result.Output -match '2026\.08\.19|latest stable|version') "$ScenarioName did not identify the version readiness failure.`n$($result.Output)"
+            Assert-True ($result.ExitCode -ne 0) "$ScenarioName should fail the yt-dlp readiness gate (exit code $($result.ExitCode)). $($result.Output)"
+            Assert-True ($result.Output -match '2026\.08\.19|version|yt-dlp -U failed') "$ScenarioName did not identify the version or updater failure. $($result.Output)"
             Assert-True ($result.Output -notmatch 'yt-dlp installed:') "$ScenarioName printed a misleading yt-dlp success line."
             Assert-True ((Get-Content -LiteralPath (Join-Path $result.InstallRoot 'professional-video-downloader.ps1') -Raw).Trim() -eq 'preexisting runtime sentinel') "$ScenarioName changed the already installed runtime before rejecting yt-dlp."
             Assert-True ((Get-Content -LiteralPath (Join-Path $result.InstallRoot 'VERSION') -Raw).Trim() -eq 'preexisting version sentinel') "$ScenarioName changed the installed VERSION before rejecting yt-dlp."
@@ -670,7 +688,6 @@ function Invoke-YtDlpVersionGateScenario {
         }
     }
 }
-
 function Invoke-MissingPackageManagerScenario {
     $workspace = New-TestWorkspace
     try {
@@ -715,66 +732,45 @@ function Invoke-InstallRootPermissionFailureScenario {
     }
 }
 
-Write-Step 'Positive: apt-based install succeeds and reports version checks'
+Write-Step 'Positive: apt-based install invokes yt-dlp -U and reports version checks'
 Invoke-AptSuccessScenario
 
-Write-Step 'Positive: brew-based install succeeds and reports version checks'
+Write-Step 'Positive: brew-based install invokes yt-dlp -U and reports version checks'
 Invoke-BrewSuccessScenario
 
 Write-Step 'Negative/regression: package-manager failure names the real failing command and falls back when pip is available'
 Invoke-AptFallbackScenario
 
-Write-Step 'Negative: POSIX installer rejects yt-dlp below the current stable release before copying or launching'
+Write-Step 'Negative: POSIX installer runs yt-dlp -U before rejecting a version below its minimum'
 Invoke-YtDlpVersionGateScenario -VersionText 'yt-dlp 2026.08.18' -ShouldPass:$false -ScenarioName 'old-version'
 
-Write-Step 'Boundary: POSIX installer refuses custom builds newer than latest stable'
-Invoke-YtDlpVersionGateScenario -VersionText 'yt-dlp 2026.08.19.1' -ShouldPass:$false -ScenarioName 'newer-custom-build' -LatestTag '2026.08.19'
+Write-Step 'Positive: newer custom yt-dlp builds pass without a latest-release comparison'
+Invoke-YtDlpVersionGateScenario -VersionText 'yt-dlp 2026.08.19.1' -ShouldPass:$true -ScenarioName 'newer-custom-build'
 
-Write-Step 'Negative: POSIX installer rejects an above-minimum but stale package before copy or launch'
-Invoke-YtDlpVersionGateScenario -VersionText 'yt-dlp 2026.08.19' -ShouldPass:$false -ScenarioName 'stale-package' -LatestTag '2026.09.01'
+Write-Step 'Positive: POSIX installer accepts its minimum supported stable version'
+Invoke-YtDlpVersionGateScenario -VersionText 'yt-dlp 2026.08.19' -ShouldPass:$true -ScenarioName 'minimum-stable-version'
 
-Write-Step 'Positive: POSIX installer accepts the exact current stable release'
-Invoke-YtDlpVersionGateScenario -VersionText 'yt-dlp 2026.09.01' -ShouldPass:$true -ScenarioName 'current-release' -LatestTag '2026.09.01'
+Write-Step 'Positive: numeric-equivalent version formatting passes after yt-dlp -U'
+Invoke-YtDlpVersionGateScenario -VersionText 'yt-dlp 2026.8.19' -ShouldPass:$true -ScenarioName 'equivalent-version-format'
 
-Write-Step 'Boundary: POSIX installer requires exact stable tag spelling, not numeric equivalence'
-Invoke-YtDlpVersionGateScenario -VersionText 'yt-dlp 2026.8.19' -ShouldPass:$false -ScenarioName 'noncanonical-current-version' -LatestTag '2026.08.19'
+Write-Step 'Boundary: the deprecated skip switch still invokes yt-dlp -U'
+Invoke-YtDlpVersionGateScenario -VersionText 'yt-dlp 2026.08.19' -ShouldPass:$true -ScenarioName 'deprecated-skip-switch' -SkipLatestReleaseCheck
 
-Write-Step 'Boundary: explicit latest-release skip allows a stable minimum build without a network lookup'
-$skipWorkspace = New-TestWorkspace
-try {
-    $skipResult = New-InstallerScenario -Uname 'Linux' -Workspace $skipWorkspace -Environment @{
-        PVD_YTDLP_VERSION = 'yt-dlp 2026.08.19'
-        PVD_LATEST_YTDLP_TAG = 'invalid-offline-value'
-        PVD_FORWARD_SKIP = '1'
-    }
-    Assert-True ($skipResult.ExitCode -eq 0) "Explicit skip did not pass the stable minimum build.`n$($skipResult.Output)"
-    Assert-True ($skipResult.Output -match 'freshness was not checked') 'Explicit skip did not explain the skipped release lookup.'
-    Assert-True ($skipResult.CallLog -notmatch 'releases/latest') 'Explicit skip still queried GitHub latest release.'
-}
-finally {
-    Remove-TestWorkspace -Path $skipWorkspace
-    if ($skipResult -and $skipResult.InstallRoot) { Remove-ScenarioInstallRoot -Path $skipResult.InstallRoot }
-}
+Write-Step 'Negative: POSIX installer refuses runtime publication when yt-dlp -U fails'
+Invoke-YtDlpVersionGateScenario -VersionText 'yt-dlp 2026.08.19' -ShouldPass:$false -ScenarioName 'self-update-failure' -UpdateExitCode 7
 
-Write-Step 'Negative: unavailable latest-release lookup fails before runtime copy with an explicit recovery path'
-Invoke-YtDlpVersionGateScenario -VersionText 'yt-dlp 2026.08.19' -ShouldPass:$false -ScenarioName 'release-query-unavailable' -LatestQueryExitCode 1
+Write-Step 'Negative: POSIX installer rejects a prerelease at its version floor after yt-dlp -U'
+Invoke-YtDlpVersionGateScenario -VersionText 'yt-dlp 2026.08.19-alpha' -ShouldPass:$false -ScenarioName 'prerelease-at-minimum'
 
-Write-Step 'Boundary: POSIX installer rejects a prerelease at the stable release floor'
-Invoke-YtDlpVersionGateScenario -VersionText 'yt-dlp 2026.08.19-alpha' -ShouldPass:$false -ScenarioName 'prerelease-version'
+Write-Step 'Positive: prerelease newer than the supported minimum passes the numeric floor'
+Invoke-YtDlpVersionGateScenario -VersionText 'yt-dlp 2026.08.20-rc1' -ShouldPass:$true -ScenarioName 'above-minimum-prerelease'
 
-Write-Step 'Boundary: POSIX installer rejects a prerelease newer than the minimum without changing owners'
-Invoke-YtDlpVersionGateScenario -VersionText 'yt-dlp 2026.08.20-rc1' -ShouldPass:$false -ScenarioName 'above-minimum-prerelease'
-
-Write-Step 'Negative: malformed synthetic latest release tag fails closed before runtime publication'
-Invoke-YtDlpVersionGateScenario -VersionText 'yt-dlp 2026.08.19' -ShouldPass:$false -ScenarioName 'invalid-latest-tag' -LatestTag 'not-a-stable-tag'
-
-Write-Step 'Boundary: POSIX installer rejects an unparseable yt-dlp version'
+Write-Step 'Boundary: POSIX installer rejects an unparseable yt-dlp version after yt-dlp -U'
 Invoke-YtDlpVersionGateScenario -VersionText 'unknown' -ShouldPass:$false -ScenarioName 'unparseable-version'
-
 Write-Step 'Boundary: missing package manager fails before any misleading success message'
 Invoke-MissingPackageManagerScenario
 
 Write-Step 'Negative: non-root install root failures surface a clear permission message'
 Invoke-InstallRootPermissionFailureScenario
 
-Write-Host '[PASS] POSIX installer validation passed.' -ForegroundColor Green
+Write-Host '[PASS] POSIX installer validation passed.'

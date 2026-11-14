@@ -216,7 +216,8 @@ function Assert-StaticVersionSurface {
     Assert-True ($readme -match [regex]::Escape("https://raw.githubusercontent.com/mytech-today-now/professional-video-downloader/v$version/install-bootstrap.ps1")) 'README install example is not pinned to the current release tag.'
     Assert-True ($readme -notmatch 'refs/heads/main') 'README still references the moving main branch in the install example.'
     Assert-True ($readme -match [regex]::Escape('install-bootstrap.ps1')) 'README install example no longer names the bootstrap script.'
-    Assert-True ($readme -match [regex]::Escape('powershell -ExecutionPolicy Bypass -Command')) 'README lost the Windows PowerShell install example.'
+    $quickInstallExampleCount = [regex]::Matches($readme, [regex]::Escape('powershell -NoProfile -ExecutionPolicy Bypass -Command')).Count
+    Assert-True ($quickInstallExampleCount -ge 2) 'README must retain both Windows PowerShell and Command Prompt install examples.'
     Assert-True ($readme -match [regex]::Escape('powershell -NoProfile -ExecutionPolicy Bypass -Command')) 'README lost the Command Prompt install example.'
 
     return $version
@@ -249,6 +250,10 @@ function New-TestYtDlpExecutable {
         $executablePath = Join-Path $binPath 'yt-dlp.cmd'
         $scriptText = @'
 @echo off
+if "%~1"=="-U" (
+  >>"%PVD_FAKE_YTDLP_LOG%" echo %*
+  exit /b 0
+)
 if "%~1"=="--version" (
   >>"%PVD_FAKE_YTDLP_LOG%" echo %*
   goto version
@@ -269,6 +274,10 @@ exit /b 0
         $executablePath = Join-Path $binPath 'yt-dlp'
         $scriptText = @'
 #!/usr/bin/env pwsh
+if ($args -contains '-U') {
+    Add-Content -LiteralPath $env:PVD_FAKE_YTDLP_LOG -Value ($args -join ' ') -Encoding Ascii
+    exit 0
+}
 if ($args -contains '--version') {
     Add-Content -LiteralPath $env:PVD_FAKE_YTDLP_LOG -Value ($args -join ' ') -Encoding Ascii
     [Console]::WriteLine($env:PVD_FAKE_YTDLP_VERSION)
@@ -316,12 +325,7 @@ function Add-TestYtDlpEnvironment {
 `$env:PVD_FAKE_DOWNLOAD = '$($DownloadPath.Replace("'", "''"))'
 `$env:PVD_FAKE_YTDLP_FAIL = '$Fail'
 function global:Invoke-WebRequest {
-    [CmdletBinding()]
-    param([string]`$Uri, [hashtable]`$Headers, [int]`$TimeoutSec, [int]`$MaximumRedirection, [switch]`$UseBasicParsing)
-    if (`$Uri -eq 'https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest') {
-        return [pscustomobject]@{ StatusCode = 200; Content = '{"tag_name":"2026.08.19","draft":false,"prerelease":false}' }
-    }
-    throw ("Unexpected network request: {0}" -f `$Uri)
+    throw 'Unexpected network request during yt-dlp preflight.'
 }
 "@
     return ($prefix + $WrapperText)
@@ -395,9 +399,10 @@ exit ([int](-not $?))
         Assert-True ($outputText -notmatch "property 'Count' cannot be found on this object") 'Smoke run hit the single-item Count regression in the summary path.'
 
         $ytDlpCalls = if (Test-Path -LiteralPath $callLogPath) { @(Get-Content -LiteralPath $callLogPath) } else { @() }
-        Assert-True ($ytDlpCalls.Count -ge 2) 'The resolved yt-dlp executable should receive both the version check and download call.'
-        Assert-True ($ytDlpCalls[0].Trim() -eq '--version') 'The effective yt-dlp executable should be version-checked before download.'
-        Assert-True ($ytDlpCalls[1] -match '--format') 'The executable used for the version check should receive download arguments after preflight.'
+        Assert-True ($ytDlpCalls.Count -ge 3) 'The resolved yt-dlp executable should receive the self-update, version check, and download calls.'
+        Assert-True ($ytDlpCalls[0].Trim() -eq '-U') 'The effective yt-dlp executable should be self-updated before version verification.'
+        Assert-True ($ytDlpCalls[1].Trim() -eq '--version') 'The effective yt-dlp executable should be version-checked after self-update.'
+        Assert-True ($ytDlpCalls[2] -match '--format') 'The executable used for the self-update and version check should receive download arguments after preflight.'
 
         if ($ForceLogPathFailure) {
             $warningText = 'Warning: Unable to write log entry. Diagnostics will no longer be recorded for this run.'
@@ -490,7 +495,7 @@ exit ([int](-not $?))
 
         $outputText = $result.OutputText
         Assert-True ($result.ExitCode -eq 1) "Failure smoke run should exit with code 1.`n$outputText"
-        Assert-True ($outputText -match 'Download failed \(yt-dlp exit code 1\)') "Failure smoke run did not report the yt-dlp failure.`n$outputText"
+        Assert-True ($outputText -match 'Download failed \(yt-dlp exit code 1\)') "Failure smoke run did not report the yt-dlp failure. $outputText"
         Assert-True ($outputText -match '========== SUMMARY ==========' ) 'Failure smoke run did not reach the summary output.'
         Assert-True ($outputText -notmatch "property 'Count' cannot be found on this object") 'Failure smoke run hit the single-item Count regression in the summary path.'
     }
@@ -634,12 +639,13 @@ exit ([int](-not $?))
             ''
         }
 
-        Assert-True ($outputText -match 'yt-dlp 2026\.08\.18 at .* is behind latest stable 2026\.08\.19') "Version-gate failure did not surface the stable-release update message.`n$outputText"
-        Assert-True ($outputText -match 'same package manager or Python interpreter') "Version-gate failure did not include owner-specific update guidance.`n$outputText"
-        Assert-True ($callLog.Trim() -eq '--version') "Version gate should only query yt-dlp --version before exiting.`n$callLog"
-        Assert-True ($outputText -notmatch 'Using cookies from browser: firefox') 'Version gate failure should happen before browser-cookie features are announced.'
-        Assert-True ($outputText -notmatch 'Using browser impersonation: chrome') 'Version gate failure should happen before impersonation is announced.'
-        Assert-True ($outputText -notmatch 'Starting high-quality download with yt-dlp') 'Version gate failure should happen before the download path starts.'
+        Assert-True ($exitCode -eq 0) "An installed version newer than the downloader minimum should proceed after yt-dlp -U. $outputText"
+        $callLines = @($callLog -split '\r?\n' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        Assert-True ($callLines.Count -ge 3 -and $callLines[0] -eq '-U' -and $callLines[1] -eq '--version') "Preflight must call yt-dlp -U before reading the version. $callLog"
+        $downloadArguments = ($callLines | Select-Object -Skip 2) -join ' '
+        Assert-True ($downloadArguments -match '--cookies-from-browser firefox' -and $downloadArguments -match '--impersonate') 'Download options did not reach yt-dlp after the updater ran.'
+        Assert-True ($outputText -match 'yt-dlp -U completed') 'The updater completion was not reported.'
+        Assert-True ($outputText -match 'Starting high-quality download with yt-dlp') 'Processing did not continue after successful self-update.'
     }
     finally {
         Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction SilentlyContinue
@@ -732,7 +738,7 @@ $script:SmokeBaselineElapsedMs = $script:LastSmokeResult.ElapsedMilliseconds
 Write-Step "Negative: missing yt-dlp stops before media processing"
 Invoke-MainScriptMissingYtDlpScenario -SourceRoot $RootPath
 
-Write-Step "Negative: outdated unsupported owner stops before media processing"
+Write-Step "Main script invokes yt-dlp -U before processing media"
 Invoke-MainScriptVersionGateScenario -SourceRoot $RootPath
 
 Write-Step "Negative: failed downloads still reach the summary without Count errors"

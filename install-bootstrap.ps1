@@ -6,7 +6,7 @@
 .DESCRIPTION
     Idempotent detect-then-install of:
       - winget / Chocolatey  (bootstraps Chocolatey from a verified MSI if winget is also absent)
-      - yt-dlp               (latest stable)
+      - yt-dlp               (self-updated with -U)
       - ffmpeg + ffprobe
       - Python 3.10+         (only if yt-dlp must be installed via pip fallback)
     Refreshes the user's PATH, verifies each binary with --version, then
@@ -51,7 +51,7 @@ if (-not $ShortcutDir) {
     $ShortcutDir = Join-Path $ShortcutDir 'myTech.Today'
 }
 
-# Latest stable yt-dlp release baseline required by this downloader.
+# Minimum supported yt-dlp version required by this installer.
 $MinYtDlpVersion = [version]'2026.08.19'
 $MinYtDlpVersionText = '2026.08.19'
 $ChocolateyBootstrapSourceUrl = 'https://github.com/chocolatey/choco/releases/download/2.7.4/chocolatey-2.7.4.0.msi'
@@ -163,72 +163,6 @@ function Invoke-YtDlpSelfUpdate {
     }
 
     return & $ProcessRunner -ExecutablePath $ExecutablePath -Arguments @('-U')
-}
-
-function Get-YtDlpInstallOwner {
-    param([Parameter(Mandatory)][string]$ExecutablePath)
-
-    if ([System.Environment]::OSVersion.Platform -ne [System.PlatformID]::Win32NT -or [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        return 'unknown'
-    }
-
-    try {
-        $resolvedPath = [System.IO.Path]::GetFullPath($ExecutablePath)
-        $wingetRoot = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet'
-        $wingetLinkPath = [System.IO.Path]::GetFullPath((Join-Path $wingetRoot 'Links\yt-dlp.exe'))
-        if ([string]::Equals($resolvedPath, $wingetLinkPath, [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $wingetLinkPath)) {
-            $linkItem = Get-Item -LiteralPath $wingetLinkPath -Force -ErrorAction Stop
-            if (($linkItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                return 'winget'
-            }
-        }
-
-        $wingetPackagesPath = [System.IO.Path]::GetFullPath((Join-Path $wingetRoot 'Packages'))
-        $wingetPackagesPrefix = $wingetPackagesPath.TrimEnd([char[]]@([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)) + [System.IO.Path]::DirectorySeparatorChar
-        if ($resolvedPath.StartsWith($wingetPackagesPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $resolvedPath -PathType Leaf)) {
-            $relativePackagePath = $resolvedPath.Substring($wingetPackagesPrefix.Length)
-            $packageDirectory = $relativePackagePath.Split([char[]]@([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar))[0]
-            if ($packageDirectory -match '^yt-dlp\.yt-dlp_.+$') {
-                return 'winget'
-            }
-        }
-    }
-    catch {
-        return 'unknown'
-    }
-
-    return 'unknown'
-}
-
-function Invoke-YtDlpOwnerUpdate {
-    param(
-        [Parameter(Mandatory)][string]$Owner,
-        [Parameter(Mandatory)][string]$ExecutablePath,
-        [Parameter(Mandatory)][string]$ExpectedVersion,
-        [Parameter(Mandatory)][string]$InstalledVersion
-    )
-
-    if ($Owner -ne 'winget' -or (Get-YtDlpInstallOwner -ExecutablePath $ExecutablePath) -ne 'winget') {
-        throw 'The resolved yt-dlp executable is not in a recognized WinGet location. No update was attempted.'
-    }
-
-    $winget = Get-Command -Name 'winget' -CommandType Application -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-    if (-not $winget -or [string]::IsNullOrWhiteSpace($winget.Source)) {
-        throw 'WinGet is unavailable for the verified WinGet-owned yt-dlp executable.'
-    }
-
-    $listOutput = @(& $winget.Source list --id 'yt-dlp.yt-dlp' --exact --source 'winget' --disable-interactivity 2>&1)
-    $listExitCode = $LASTEXITCODE
-    $listText = $listOutput -join "`n"
-    if ($listExitCode -ne 0 -or $listText -notmatch '(?i)yt-dlp\.yt-dlp') {
-        throw ("WinGet could not find or verify the installed yt-dlp.yt-dlp package. {0}" -f $listText)
-    }
-
-    Write-Info2 ("Updating yt-dlp {0} to latest stable {1} through WinGet..." -f $InstalledVersion, $ExpectedVersion)
-    $updateOutput = @(& $winget.Source upgrade --id 'yt-dlp.yt-dlp' --exact --version $ExpectedVersion --source 'winget' --scope 'user' --silent --accept-package-agreements --accept-source-agreements --disable-interactivity 2>&1)
-    $updateExitCode = $LASTEXITCODE
-    return [pscustomobject]@{ ExitCode = $updateExitCode; Output = ($updateOutput -join "`n") }
 }
 
 function Confirm-YtDlpReadiness {
