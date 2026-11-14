@@ -322,128 +322,40 @@ yt_dlp_version_details() {
     '
 }
 
-yt_dlp_compare_versions() {
-    awk -v installed="$1" -v latest="$2" '
-        BEGIN {
-            installed_count = split(installed, installed_parts, /[.]/)
-            latest_count = split(latest, latest_parts, /[.]/)
-            part_count = installed_count > latest_count ? installed_count : latest_count
-            for (part = 1; part <= part_count; part++) {
-                installed_part = part <= installed_count ? installed_parts[part] + 0 : 0
-                latest_part = part <= latest_count ? latest_parts[part] + 0 : 0
-                if (installed_part > latest_part) { print 1; exit }
-                if (installed_part < latest_part) { print -1; exit }
-            }
-            print 0
-        }
-    '
-}
-
-read_latest_ytdlp_release_tag() {
-    latest_tag="$(pwsh -NoLogo -NoProfile -NonInteractive -Command '
-$ErrorActionPreference = "Stop"
-$ProgressPreference = "SilentlyContinue"
-$uri = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
-$release = Invoke-RestMethod -Uri $uri -TimeoutSec 20 -Headers @{ Accept = "application/vnd.github+json"; "User-Agent" = "ProfessionalVideoDownloader" }
-if ($null -eq $release -or $release -is [System.Array] -or $release -is [string]) { throw "GitHub returned release data that was not an object." }
-$tagProperty = $release.PSObject.Properties["tag_name"]
-$draftProperty = $release.PSObject.Properties["draft"]
-$prereleaseProperty = $release.PSObject.Properties["prerelease"]
-if (-not $tagProperty -or -not $draftProperty -or -not $prereleaseProperty) { throw "GitHub release data is incomplete." }
-if ($tagProperty.Value -isnot [string] -or $draftProperty.Value -isnot [bool] -or $prereleaseProperty.Value -isnot [bool]) { throw "GitHub release data has invalid field types." }
-if ($draftProperty.Value -or $prereleaseProperty.Value) { throw "GitHub latest release is not stable." }
-$match = [regex]::Match($tagProperty.Value, "^(?<date>\d{4}\.\d{2}\.\d{2})(?:\.\d+)?$")
-if (-not $match.Success) { throw "GitHub returned a non-stable yt-dlp tag." }
-$releaseDate = [datetime]::MinValue
-if (-not [datetime]::TryParseExact($match.Groups["date"].Value, "yyyy.MM.dd", [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$releaseDate)) { throw "GitHub returned an invalid yt-dlp release date." }
-[Console]::Out.Write($tagProperty.Value)
-' 2>/dev/null)" || {
-        log_err "Could not establish the latest stable yt-dlp release. No runtime files were copied. Restore GitHub API access and rerun, or explicitly pass -SkipYtDlpLatestReleaseCheck with a stable version at or above ${MIN_YTDLP_VERSION}."
+ensure_ytdlp_readiness() {
+    executable_path="$(command -v yt-dlp 2>/dev/null)" || {
+        log_err 'Unable to resolve yt-dlp from PATH.'
         exit 1
     }
-    [ -n "${latest_tag}" ] || {
-        log_err "GitHub returned no latest stable yt-dlp tag. No runtime files were copied; restore API access and rerun or explicitly pass -SkipYtDlpLatestReleaseCheck."
+    [ -n "${executable_path}" ] || {
+        log_err 'Unable to resolve yt-dlp from PATH.'
         exit 1
     }
-    printf '%s\n' "${latest_tag}"
-}
 
-ensure_ytdlp_latest_readiness() {
-    version_text="$1"
-    assert_ytdlp_version "${version_text}"
-
-    version_details="$(yt_dlp_version_details "${version_text}")"
-    case "${version_details}" in
-        unknown|unknown\ *)
-            log_err "Unable to parse the exact yt-dlp version '${version_text}'. No runtime files were copied. Update through the existing owner and rerun install.sh."
-            exit 1
-            ;;
-    esac
-    installed_version="${version_details%% *}"
-    installed_suffix=""
-    if [ "${version_details#* }" != "${version_details}" ]; then
-        installed_suffix="${version_details#* }"
+    log_info 'Running yt-dlp -U on the resolved executable...'
+    if "${executable_path}" -U; then
+        :
+    else
+        update_status=$?
+        log_err "yt-dlp -U failed for '${executable_path}' (exit code ${update_status}). No runtime files were copied."
+        log_err 'This self-updater supports release binaries; update pip or package-manager installations with their owning tool, then rerun.'
+        exit 1
     fi
+
+    version_text="$("${executable_path}" --version 2>/dev/null | head -n 1 || true)"
+    assert_ytdlp_version "${version_text}"
+    YTDLP_EXECUTABLE="${executable_path}"
+    YTDLP_VERSION_TEXT="${version_text}"
 
     if [ "${SKIP_YTDLP_LATEST_RELEASE_CHECK:-0}" = '1' ]; then
-        if [ -n "${installed_suffix}" ]; then
-            log_err "yt-dlp ${version_text} is a prerelease. -SkipYtDlpLatestReleaseCheck still requires a stable version at or above ${MIN_YTDLP_VERSION}; no runtime files were copied."
-            exit 1
-        fi
-        log_warn "GitHub latest-release lookup was skipped as requested. yt-dlp ${version_text} meets minimum ${MIN_YTDLP_VERSION}; release freshness was not checked."
-        return 0
+        log_warn '-SkipYtDlpLatestReleaseCheck is deprecated and ignored. yt-dlp -U ran anyway.'
     fi
-
-    latest_tag="$(read_latest_ytdlp_release_tag)"
-    latest_details="$(yt_dlp_version_details "${latest_tag}")"
-    case "${latest_details}" in
-        unknown|unknown\ *)
-            log_err "GitHub returned an invalid latest stable yt-dlp version '${latest_tag}'. No runtime files were copied."
-            exit 1
-            ;;
-    esac
-    latest_version="${latest_details%% *}"
-    latest_suffix=""
-    if [ "${latest_details#* }" != "${latest_details}" ]; then
-        latest_suffix="${latest_details#* }"
-    fi
-    if [ -n "${latest_suffix}" ]; then
-        log_err "GitHub latest stable tag unexpectedly contains a prerelease suffix. No runtime files were copied."
-        exit 1
-    fi
-
-    comparison="$(yt_dlp_compare_versions "${installed_version}" "${latest_version}")"
-    case "${comparison}" in
-        1)
-            log_err "Installed yt-dlp ${installed_version} is newer than latest stable ${latest_version}. install.sh will not downgrade a newer or custom build; no runtime files were copied."
-            log_err "Install the required stable release through its existing package manager or Python interpreter, then rerun install.sh."
-            exit 1
-            ;;
-        -1)
-            log_err "Installed yt-dlp ${installed_version} is behind latest stable ${latest_version}. No runtime files were copied."
-            log_err "Update it with the same package manager or Python interpreter that owns this executable, then rerun install.sh. Do not switch package managers or Python interpreters."
-            exit 1
-            ;;
-        0)
-            if [ -n "${installed_suffix}" ] || [ "${installed_version}" != "${latest_tag}" ]; then
-                log_err "Installed yt-dlp ${version_text} does not exactly match latest stable ${latest_tag}. No runtime files were copied. Update it through its existing owner, then rerun install.sh."
-                exit 1
-            fi
-            ;;
-        *)
-            log_err "Could not compare installed yt-dlp '${installed_version}' with latest stable '${latest_version}'. No runtime files were copied."
-            exit 1
-            ;;
-    esac
 }
-
 ensure_ytdlp() {
     log_step 'Checking yt-dlp'
     if have yt-dlp; then
-        version_text="$(yt-dlp --version 2>/dev/null | head -n 1 || true)"
-        [ -n "${version_text}" ] || version_text='unknown'
-        ensure_ytdlp_latest_readiness "${version_text}"
-        log_ok "yt-dlp already installed: ${version_text}"
+        ensure_ytdlp_readiness
+        log_ok "yt-dlp already installed: ${YTDLP_VERSION_TEXT}"
         return
     fi
     log_info 'yt-dlp not found; installing...'
@@ -469,12 +381,9 @@ ensure_ytdlp() {
         fi
     fi
     have yt-dlp || { log_err 'yt-dlp installation failed.'; exit 1; }
-    version_text="$(yt-dlp --version 2>/dev/null | head -n 1 || true)"
-    [ -n "${version_text}" ] || version_text='unknown'
-    ensure_ytdlp_latest_readiness "${version_text}"
-    log_ok "yt-dlp installed: ${version_text}"
+    ensure_ytdlp_readiness
+    log_ok "yt-dlp installed: ${YTDLP_VERSION_TEXT}"
 }
-
 ensure_ffmpeg() {
     log_step 'Checking ffmpeg + ffprobe'
     if have ffmpeg && have ffprobe; then

@@ -5,9 +5,7 @@
     Professional Video Downloader — a yt-dlp wrapper supporting 1,800+ sites.
 
 .PARAMETER SkipYtDlpLatestReleaseCheck
-    Skip only the GitHub latest stable release lookup for this invocation. The
-    installed yt-dlp executable must still report a valid stable version at or
-    above the configured minimum. This option never updates yt-dlp.
+    Deprecated compatibility switch. yt-dlp -U still runs for every invocation.
 
 .DESCRIPTION
     Robust, user-friendly PowerShell wrapper around yt-dlp. Accepts any well-formed
@@ -122,8 +120,7 @@ param(
     [Parameter()]
     [switch]$Impersonate,
 
-    # Skip only the latest GitHub release lookup after validating the installed
-    # stable version and minimum. This option never triggers an automatic update.
+    # Deprecated compatibility switch. Self-update still runs on every invocation.
     [Parameter()]
     [switch]$SkipYtDlpLatestReleaseCheck,
 
@@ -259,175 +256,6 @@ function Invoke-YtDlpSelfUpdate {
     }
 
     return & $ProcessRunner -ExecutablePath $ExecutablePath -Arguments @('-U')
-}
-
-function Get-YtDlpStableReleaseVersionInfo {
-    param([Parameter(Mandatory)][string]$ReleaseTag)
-
-    $match = [regex]::Match($ReleaseTag, '^(?<date>\d{4}\.\d{2}\.\d{2})(?:\.(?<revision>\d+))?$')
-    if (-not $match.Success) {
-        throw 'GitHub returned a release tag that is not a stable yt-dlp version.'
-    }
-
-    $releaseDate = [datetime]::MinValue
-    $dateParsed = [datetime]::TryParseExact(
-        $match.Groups['date'].Value,
-        'yyyy.MM.dd',
-        [System.Globalization.CultureInfo]::InvariantCulture,
-        [System.Globalization.DateTimeStyles]::None,
-        [ref]$releaseDate
-    )
-    if (-not $dateParsed) {
-        throw 'GitHub returned a yt-dlp release tag with an invalid calendar date.'
-    }
-
-    $versionInfo = Get-YtDlpVersionInfo -VersionText $ReleaseTag
-    if ($versionInfo.Suffix) {
-        throw 'GitHub returned a release tag with a prerelease suffix.'
-    }
-
-    return $versionInfo
-}
-
-function Get-LatestStableYtDlpRelease {
-    $releaseUri = 'https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest'
-    try {
-        $originalSecurityProtocol = [Net.ServicePointManager]::SecurityProtocol
-        try {
-            [Net.ServicePointManager]::SecurityProtocol = $originalSecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-            $response = Invoke-WebRequest -Uri $releaseUri -UseBasicParsing -TimeoutSec 20 -MaximumRedirection 3 -Headers @{
-                Accept = 'application/vnd.github+json'
-                'User-Agent' = 'ProfessionalVideoDownloader'
-            } -ErrorAction Stop
-        }
-        finally {
-            [Net.ServicePointManager]::SecurityProtocol = $originalSecurityProtocol
-        }
-        if ($null -eq $response) {
-            throw 'GitHub returned no response object.'
-        }
-
-        $statusProperty = $response.PSObject.Properties['StatusCode']
-        $contentProperty = $response.PSObject.Properties['Content']
-        if (-not $statusProperty -or -not $contentProperty -or $statusProperty.Value -isnot [int] -or $contentProperty.Value -isnot [string]) {
-            throw 'GitHub returned a malformed HTTP response.'
-        }
-        if ($statusProperty.Value -ne 200) {
-            throw ("GitHub returned HTTP status {0}." -f $statusProperty.Value)
-        }
-
-        $content = $contentProperty.Value
-        if (-not $content -or $content.Length -gt 1MB) {
-            throw 'GitHub returned an empty or unexpectedly large release response.'
-        }
-        $release = $content | ConvertFrom-Json -ErrorAction Stop
-
-        if ($null -eq $release -or $release -is [System.Array] -or $release -is [string]) {
-            throw 'GitHub returned release data that was not a JSON object.'
-        }
-        $tagProperty = $release.PSObject.Properties['tag_name']
-        $draftProperty = $release.PSObject.Properties['draft']
-        $prereleaseProperty = $release.PSObject.Properties['prerelease']
-        if (-not $tagProperty -or -not $draftProperty -or -not $prereleaseProperty) {
-            throw 'GitHub release data is missing tag_name, draft, or prerelease.'
-        }
-        if ($tagProperty.Value -isnot [string] -or $draftProperty.Value -isnot [bool] -or $prereleaseProperty.Value -isnot [bool]) {
-            throw 'GitHub release data has invalid tag_name, draft, or prerelease types.'
-        }
-        if ($draftProperty.Value -or $prereleaseProperty.Value) {
-            throw 'GitHub latest release endpoint returned a draft or prerelease.'
-        }
-
-        $tag = $tagProperty.Value
-        $versionInfo = Get-YtDlpStableReleaseVersionInfo -ReleaseTag $tag
-
-        return [pscustomobject]@{
-            Tag     = $tag
-            Version = $versionInfo.Version
-        }
-    }
-    catch {
-        throw ("Unable to retrieve and validate the latest stable yt-dlp release from GitHub. Check network access and rerun. {0}" -f $_.Exception.Message)
-    }
-}
-
-function Get-YtDlpInstallOwner {
-    param([Parameter(Mandatory)][string]$ExecutablePath)
-
-    if ([System.Environment]::OSVersion.Platform -ne [System.PlatformID]::Win32NT -or [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        return 'unknown'
-    }
-
-    try {
-        $resolvedPath = [System.IO.Path]::GetFullPath($ExecutablePath)
-        $wingetRoot = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet'
-        $wingetLinkPath = [System.IO.Path]::GetFullPath((Join-Path $wingetRoot 'Links\yt-dlp.exe'))
-        if ([string]::Equals($resolvedPath, $wingetLinkPath, [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $wingetLinkPath)) {
-            $linkItem = Get-Item -LiteralPath $wingetLinkPath -Force -ErrorAction Stop
-            if (($linkItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                return 'winget'
-            }
-        }
-
-        $wingetPackagesPath = [System.IO.Path]::GetFullPath((Join-Path $wingetRoot 'Packages'))
-        $wingetPackagesPrefix = $wingetPackagesPath.TrimEnd([char[]]@([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)) + [System.IO.Path]::DirectorySeparatorChar
-        if ($resolvedPath.StartsWith($wingetPackagesPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $resolvedPath -PathType Leaf)) {
-            $relativePackagePath = $resolvedPath.Substring($wingetPackagesPrefix.Length)
-            $packageDirectory = $relativePackagePath.Split([char[]]@([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar))[0]
-            if ($packageDirectory -match '^yt-dlp\.yt-dlp_.+$') {
-                return 'winget'
-            }
-        }
-    }
-    catch {}
-
-    return 'unknown'
-}
-
-function Invoke-YtDlpOwnerUpdate {
-    param(
-        [Parameter(Mandatory)][string]$Owner,
-        [Parameter(Mandatory)][string]$ExecutablePath,
-        [Parameter(Mandatory)][string]$ExpectedVersion,
-        [Parameter(Mandatory)][string]$InstalledVersion
-    )
-
-    if ($Owner -ne 'winget') {
-        throw 'This yt-dlp installation owner is not supported for automatic updates.'
-    }
-    if ((Get-YtDlpInstallOwner -ExecutablePath $ExecutablePath) -ne $Owner) {
-        throw 'The resolved yt-dlp executable no longer matches a recognized WinGet path. No update was attempted.'
-    }
-
-    $winget = Get-Command -Name 'winget' -CommandType Application -ErrorAction SilentlyContinue
-    if (-not $winget -or [string]::IsNullOrWhiteSpace($winget.Source)) {
-        throw 'The executable is in a recognized WinGet location, but WinGet is unavailable. Restore WinGet, then rerun.'
-    }
-
-    $listOutput = @(& $winget.Source list --id 'yt-dlp.yt-dlp' --exact --source 'winget' --disable-interactivity 2>&1)
-    $listExitCode = $LASTEXITCODE
-    if ($listExitCode -ne 0 -or (($listOutput -join "`n") -notmatch '(?i)yt-dlp\.yt-dlp')) {
-        throw 'WinGet did not confirm the installed yt-dlp package. No update was attempted. Repair or reinstall yt-dlp with WinGet, then rerun.'
-    }
-
-    Write-Colored ("Updating yt-dlp {0} to latest stable {1} through WinGet..." -f $InstalledVersion, $ExpectedVersion) -Color $ColorInfo
-    Write-Log -Message 'yt-dlp update started' -Context @{
-        version = $InstalledVersion
-        target  = $ExpectedVersion
-        owner   = $Owner
-    }
-
-    $arguments = @(
-        'upgrade', '--id', 'yt-dlp.yt-dlp', '--exact', '--version', $ExpectedVersion,
-        '--source', 'winget', '--scope', 'user', '--silent',
-        '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity'
-    )
-    $null = @(& $winget.Source @arguments 2>&1)
-    $exitCode = $LASTEXITCODE
-
-    return [pscustomobject]@{
-        ExitCode = $exitCode
-    }
 }
 
 function Invoke-YtDlpUpdatePreflight {
