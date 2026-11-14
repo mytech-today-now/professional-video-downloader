@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [string]$RootPath
+    [string]$RootPath,
+    [switch]$ReadmeBootstrapIntegrityOnly
 )
 
 Set-StrictMode -Version 3.0
@@ -824,6 +825,8 @@ function Invoke-YtDlpVersionGateScenario {
         Assert-True (($ArgList -join ' ') -eq '--version') 'Version gate test should only capture yt-dlp --version.'
         return $VersionText
     }
+    function Get-YtDlpExecutablePath { return 'yt-dlp' }
+    function Get-LatestStableYtDlpRelease { return [pscustomobject]@{ Tag = '2026.08.19'; Version = [version]'2026.08.19' } }
     function Install-Package {
         $script:VersionGateInstallCalled = $true
         throw 'Install-Package should not run during yt-dlp version gate tests.'
@@ -850,8 +853,8 @@ function Invoke-YtDlpVersionGateScenario {
         Assert-True ($script:VersionGateCaptureCount -eq 1) "$ScenarioName should capture the yt-dlp version exactly once."
         if ($ShouldFail) {
             Assert-True ($null -ne $caught) "$ScenarioName should have failed closed."
-            Assert-True ($caught -match 'too old|Unable to determine') "$ScenarioName did not surface a version-gate failure."
-            Assert-True ($caught -match [regex]::Escape("run 'yt-dlp -U' for standalone release binaries")) "$ScenarioName did not include the upgrade path."
+            Assert-True ($caught -match 'too old|Unable to determine|newer than latest stable|behind latest stable') "$ScenarioName did not surface a version-gate failure."
+            Assert-True ($caught -match 'existing owner|same package manager|run ''yt-dlp -U''') "$ScenarioName did not include the owner-preserving recovery path."
         }
         else {
             Assert-True ($null -eq $caught) "$ScenarioName should have succeeded with a supported yt-dlp version."
@@ -859,6 +862,250 @@ function Invoke-YtDlpVersionGateScenario {
         }
     }
     finally {
+        Remove-TestWorkspace -Path $workspace
+    }
+}
+
+function New-YtDlpReadinessTestHooks {
+    param(
+        [Parameter(Mandatory)][hashtable]$State,
+        [Parameter(Mandatory)][string]$LatestTag
+    )
+
+    $versionReader = {
+        param($Path)
+        $State.VersionCalls++
+        if ($Path -ne $State.OriginalPath -and $Path -ne $State.RefreshedPath) {
+            throw "Unexpected version-check path: $Path"
+        }
+        return ('yt-dlp {0}' -f $State.Version)
+    }.GetNewClosure()
+    $releaseReader = {
+        $State.ReleaseCalls++
+        return [pscustomobject]@{ Tag = $LatestTag }
+    }.GetNewClosure()
+    $ownerResolver = {
+        param($Path)
+        $State.OwnerCalls++
+        if ($Path -eq $State.OriginalPath) { return $State.Owner }
+        if ($Path -eq $State.RefreshedPath) { return $State.RefreshedOwner }
+        throw "Unexpected owner-check path: $Path"
+    }.GetNewClosure()
+    $executableResolver = {
+        return $State.CurrentPath
+    }.GetNewClosure()
+    $updateAction = {
+        param($DetectedOwner, $Path, $TargetVersion, $InstalledVersion)
+        $State.UpdateCalls++
+        $State.UpdateInputs = [pscustomobject]@{ Owner = $DetectedOwner; Path = $Path; Target = $TargetVersion; Installed = $InstalledVersion }
+        if ($State.UpdateFailure) { throw $State.UpdateFailure }
+        if ($State.UpdateExitCode -ne 0) {
+            return [pscustomobject]@{ ExitCode = $State.UpdateExitCode; Output = $State.UpdateOutput }
+        }
+        $State.Version = $TargetVersion
+        $State.CurrentPath = $State.RefreshedPath
+        return [pscustomobject]@{ ExitCode = 0; Output = 'synthetic update succeeded' }
+    }.GetNewClosure()
+
+    return [pscustomobject]@{
+        VersionReader = $versionReader
+        ReleaseReader = $releaseReader
+        OwnerResolver = $ownerResolver
+        ExecutableResolver = $executableResolver
+        UpdateAction = $updateAction
+    }
+}
+
+function Invoke-SyntheticYtDlpReadiness {
+    param(
+        [Parameter(Mandatory)][hashtable]$State,
+        [Parameter(Mandatory)][string]$LatestTag,
+        [switch]$SkipLatestReleaseCheck
+    )
+
+    $hooks = New-YtDlpReadinessTestHooks -State $State -LatestTag $LatestTag
+    return Confirm-YtDlpLatestReadiness `
+        -ExecutablePath $State.CurrentPath `
+        -VersionReader $hooks.VersionReader `
+        -ReleaseReader $hooks.ReleaseReader `
+        -OwnerResolver $hooks.OwnerResolver `
+        -ExecutableResolver $hooks.ExecutableResolver `
+        -UpdateAction $hooks.UpdateAction `
+        -SkipLatestReleaseCheck:$SkipLatestReleaseCheck
+}
+
+function New-YtDlpReadinessTestState {
+    param(
+        [string]$Version = '2026.08.19',
+        [string]$Owner = 'unknown'
+    )
+
+    return @{
+        OriginalPath = 'C:\synthetic\yt-dlp-old.exe'
+        RefreshedPath = 'C:\synthetic\yt-dlp-refreshed.exe'
+        CurrentPath = 'C:\synthetic\yt-dlp-old.exe'
+        Version = $Version
+        Owner = $Owner
+        RefreshedOwner = 'winget'
+        VersionCalls = 0
+        ReleaseCalls = 0
+        OwnerCalls = 0
+        UpdateCalls = 0
+        UpdateExitCode = 0
+        UpdateOutput = ''
+        UpdateFailure = ''
+        UpdateInputs = $null
+    }
+}
+
+function Invoke-YtDlpLatestReadinessScenarios {
+    $currentState = New-YtDlpReadinessTestState -Version '2026.08.19' -Owner 'winget'
+    $current = Invoke-SyntheticYtDlpReadiness -State $currentState -LatestTag '2026.08.19'
+    Assert-True (-not $current.Updated) 'An exact-minimum current stable build must not update.'
+    Assert-True ($current.InstalledText -eq 'yt-dlp 2026.08.19') 'The exact-minimum current build was not preserved.'
+    Assert-True ($currentState.ReleaseCalls -eq 1) 'The current stable scenario did not read the synthetic release.'
+    Assert-True ($currentState.OwnerCalls -eq 0 -and $currentState.UpdateCalls -eq 0) 'The current stable scenario must not inspect ownership or update.'
+
+    $staleState = New-YtDlpReadinessTestState -Version '2026.08.20' -Owner 'winget'
+    $stale = Invoke-SyntheticYtDlpReadiness -State $staleState -LatestTag '2026.09.01'
+    Assert-True $stale.Updated 'A stale confirmed WinGet install should update through the same owner.'
+    Assert-True ($stale.ExecutablePath -eq $staleState.RefreshedPath) 'The updated executable path was not re-resolved.'
+    Assert-True ($staleState.UpdateInputs.Owner -eq 'winget' -and $staleState.UpdateInputs.Path -eq $staleState.OriginalPath) 'The update did not use the original exact WinGet-owned executable.'
+    Assert-True ($staleState.VersionCalls -eq 2) 'The exact original and refreshed executables were not both version-checked.'
+
+    $belowFloorState = New-YtDlpReadinessTestState -Version '2026.08.18' -Owner 'winget'
+    $belowFloorError = ''
+    try { $null = Invoke-SyntheticYtDlpReadiness -State $belowFloorState -LatestTag '2026.09.01' } catch { $belowFloorError = $_.Exception.Message }
+    Assert-True ($belowFloorError -match 'too old|Minimum required') 'A build below the minimum must fail the existing floor gate.'
+    Assert-True ($belowFloorState.ReleaseCalls -eq 0 -and $belowFloorState.UpdateCalls -eq 0) 'A below-minimum build must stop before release or owner update.'
+
+    $prereleaseState = New-YtDlpReadinessTestState -Version '2026.08.19-rc1' -Owner 'winget'
+    $prereleaseError = ''
+    try { $null = Invoke-SyntheticYtDlpReadiness -State $prereleaseState -LatestTag '2026.09.01' } catch { $prereleaseError = $_.Exception.Message }
+    Assert-True ($prereleaseError -match 'too old|stable release') 'A prerelease at the configured minimum must be rejected.'
+    Assert-True ($prereleaseState.ReleaseCalls -eq 0 -and $prereleaseState.UpdateCalls -eq 0) 'A minimum prerelease must stop before release or update.'
+
+    $staleCustomOwner = New-YtDlpReadinessTestState -Version '2026.08.20' -Owner 'chocolatey'
+    $staleCustomError = ''
+    try { $null = Invoke-SyntheticYtDlpReadiness -State $staleCustomOwner -LatestTag '2026.09.01' } catch { $staleCustomError = $_.Exception.Message }
+    Assert-True ($staleCustomError -match 'owner is not a verified per-user WinGet package') 'Stale Chocolatey ownership must fail closed rather than switch owners.'
+    Assert-True ($staleCustomError -match 'choco upgrade yt-dlp -y') 'Stale Chocolatey guidance must name its same-owner recovery command.'
+    Assert-True ($staleCustomOwner.UpdateCalls -eq 0) 'A non-WinGet owner must not be updated automatically.'
+
+    $unknownOwner = New-YtDlpReadinessTestState -Version '2026.08.20' -Owner 'unknown'
+    $unknownOwnerError = ''
+    try { $null = Invoke-SyntheticYtDlpReadiness -State $unknownOwner -LatestTag '2026.09.01' } catch { $unknownOwnerError = $_.Exception.Message }
+    Assert-True ($unknownOwnerError -match 'same package manager or Python interpreter') 'An unknown owner must fail with manual owner guidance.'
+    Assert-True ($unknownOwner.UpdateCalls -eq 0) 'An unknown owner must never be updated automatically.'
+
+    $newerState = New-YtDlpReadinessTestState -Version '2026.09.01.1' -Owner 'winget'
+    $newerError = ''
+    try { $null = Invoke-SyntheticYtDlpReadiness -State $newerState -LatestTag '2026.09.01' } catch { $newerError = $_.Exception.Message }
+    Assert-True ($newerError -match 'newer than latest stable') 'A newer custom build must not be downgraded.'
+    Assert-True ($newerState.OwnerCalls -eq 0 -and $newerState.UpdateCalls -eq 0) 'A newer custom build must stop before owner detection or update.'
+
+    $invalidState = New-YtDlpReadinessTestState -Version '2026.08.20' -Owner 'winget'
+    $invalidError = ''
+    try { $null = Invoke-SyntheticYtDlpReadiness -State $invalidState -LatestTag '2026.09.31' } catch { $invalidError = $_.Exception.Message }
+    Assert-True ($invalidError -match 'invalid calendar date|latest stable yt-dlp version') 'An invalid release date must fail closed.'
+    Assert-True ($invalidState.OwnerCalls -eq 0 -and $invalidState.UpdateCalls -eq 0) 'An invalid latest tag must stop before owner detection or update.'
+
+    $skipState = New-YtDlpReadinessTestState -Version '2026.08.19' -Owner 'unknown'
+    $skip = Invoke-SyntheticYtDlpReadiness -State $skipState -LatestTag 'not-used' -SkipLatestReleaseCheck
+    Assert-True $skip.LatestReleaseCheckSkipped 'The explicit skip path was not reported.'
+    Assert-True ($skipState.ReleaseCalls -eq 0 -and $skipState.OwnerCalls -eq 0 -and $skipState.UpdateCalls -eq 0) 'The skip path must not query latest release or update ownership.'
+    Assert-True (Test-SkipYtDlpLatestReleaseCheck -Arguments @('-SkipYtDlpLatestReleaseCheck')) 'The installer did not recognize the forwarded skip switch.'
+    Assert-True (Test-SkipYtDlpLatestReleaseCheck -Arguments @('-SkipYtDlpLatestReleaseCheck:$true')) 'The installer did not recognize the explicit true switch form.'
+    Assert-True (-not (Test-SkipYtDlpLatestReleaseCheck -Arguments @('-SkipYtDlpLatestReleaseCheck:$false'))) 'The installer treated an explicit false switch as a release-check skip.'
+
+    $skipPrereleaseState = New-YtDlpReadinessTestState -Version '2026.09.01-alpha' -Owner 'unknown'
+    $skipPrereleaseError = ''
+    try { $null = Invoke-SyntheticYtDlpReadiness -State $skipPrereleaseState -LatestTag 'not-used' -SkipLatestReleaseCheck } catch { $skipPrereleaseError = $_.Exception.Message }
+    Assert-True ($skipPrereleaseError -match 'not stable') 'The latest-release skip must still reject prerelease builds.'
+
+    $ownerErrorState = New-YtDlpReadinessTestState -Version '2026.08.20' -Owner 'winget'
+    $ownerErrorHooks = New-YtDlpReadinessTestHooks -State $ownerErrorState -LatestTag '2026.09.01'
+    $ownerErrorHooks.OwnerResolver = { param($Path) throw 'Synthetic owner metadata failure.' }
+    $ownerError = ''
+    try {
+        $null = Confirm-YtDlpLatestReadiness -ExecutablePath $ownerErrorState.CurrentPath -VersionReader $ownerErrorHooks.VersionReader -ReleaseReader $ownerErrorHooks.ReleaseReader -OwnerResolver $ownerErrorHooks.OwnerResolver -ExecutableResolver $ownerErrorHooks.ExecutableResolver -UpdateAction $ownerErrorHooks.UpdateAction
+    } catch { $ownerError = $_.Exception.Message }
+    Assert-True ($ownerError -match 'Could not verify the owner|same package manager or Python interpreter') 'Unexpected owner detection must fail closed with owner-preserving instructions.'
+    Assert-True ($ownerErrorState.UpdateCalls -eq 0) 'Unexpected owner detection must stop before update.'
+
+    foreach ($failureCase in @(
+        @{ Text = 'package not found'; Pattern = 'winget install --id yt-dlp\.yt-dlp --exact --source winget'; Name = 'package-not-found' },
+        @{ Text = 'Access is denied (0x80070005)'; Pattern = 'Recovery: rerun with access to the existing per-user WinGet installation'; Name = 'permission-denied' }
+    )) {
+        $failureState = New-YtDlpReadinessTestState -Version '2026.08.20' -Owner 'winget'
+        $failureState.UpdateFailure = $failureCase.Text
+        $failureHooks = New-YtDlpReadinessTestHooks -State $failureState -LatestTag '2026.09.01'
+        $failureError = ''
+        try {
+            $null = Confirm-YtDlpLatestReadiness -ExecutablePath $failureState.CurrentPath -VersionReader $failureHooks.VersionReader -ReleaseReader $failureHooks.ReleaseReader -OwnerResolver $failureHooks.OwnerResolver -ExecutableResolver $failureHooks.ExecutableResolver -UpdateAction $failureHooks.UpdateAction
+        } catch { $failureError = $_.Exception.Message }
+        Assert-True ($failureError -match $failureCase.Pattern) "$($failureCase.Name) did not provide its specific same-owner recovery path. Actual: $failureError"
+        Assert-True ($failureError -match 'No runtime files were copied') "$($failureCase.Name) did not state that runtime files were not published."
+        Assert-True ($failureState.UpdateCalls -eq 1) "$($failureCase.Name) should make only one synthetic update attempt."
+    }
+}
+
+function Invoke-InstallerYtDlpRefusalPublicationScenario {
+    $workspace = New-TestWorkspace
+    $sourceRoot = Join-Path $workspace 'source'
+    $installRoot = Join-Path $workspace 'installed runtime'
+    $shortcutDir = Join-Path $workspace 'shortcuts'
+    New-Item -ItemType Directory -Path $sourceRoot,$installRoot -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $sourceRoot 'VERSION') -Value '1.0.0' -Encoding Ascii
+    Set-Content -LiteralPath (Join-Path $sourceRoot 'professional-video-downloader.ps1') -Value 'new runtime candidate' -Encoding Ascii
+    Set-Content -LiteralPath (Join-Path $installRoot 'professional-video-downloader.ps1') -Value 'existing runtime sentinel' -Encoding Ascii
+    Set-Content -LiteralPath (Join-Path $installRoot 'VERSION') -Value 'existing version sentinel' -Encoding Ascii
+    Set-Content -LiteralPath (Join-Path $installRoot 'configuration.json') -Value '{"preserve":true}' -Encoding Ascii
+    $script:RuntimeCopyAttempted = $false
+    $script:ShortcutWriteAttempted = $false
+    $script:RuntimeLaunchAttempted = $false
+    $transcriptPath = Join-Path $workspace 'refusal.transcript.log'
+
+    function Test-IsAdmin { return $true }
+    function Get-PackageManager { return 'choco' }
+    function Ensure-YtDlp { throw 'Synthetic stale yt-dlp owner refusal. No runtime files were copied.' }
+    function Ensure-Ffmpeg { throw 'Ensure-Ffmpeg must not run after yt-dlp readiness is refused.' }
+    function Install-RuntimeFiles {
+        $script:RuntimeCopyAttempted = $true
+        throw 'Install-RuntimeFiles must not run after yt-dlp readiness is refused.'
+    }
+    function Set-DownloaderShortcut {
+        $script:ShortcutWriteAttempted = $true
+        throw 'Set-DownloaderShortcut must not run after yt-dlp readiness is refused.'
+    }
+    function Start-Process {
+        $script:RuntimeLaunchAttempted = $true
+        throw 'Start-Process must not run after yt-dlp readiness is refused.'
+    }
+
+    Start-Transcript -LiteralPath $transcriptPath -Force | Out-Null
+    try {
+        $result = Invoke-Installer -SourceDir $sourceRoot -InstallRoot $installRoot -ShortcutDir $shortcutDir
+    }
+    finally {
+        Stop-Transcript | Out-Null
+    }
+
+    $transcript = Get-FileText -Path $transcriptPath
+    try {
+        Assert-True ($result -eq 1) 'The installer should return failure when yt-dlp readiness is refused.'
+        Assert-True ($transcript -match 'Synthetic stale yt-dlp owner refusal') 'The installer did not preserve the readiness refusal.'
+        Assert-True (-not $script:RuntimeCopyAttempted) 'The installer copied runtime files after readiness was refused.'
+        Assert-True (-not $script:ShortcutWriteAttempted) 'The installer wrote a shortcut after readiness was refused.'
+        Assert-True (-not $script:RuntimeLaunchAttempted) 'The installer launched the runtime after readiness was refused.'
+        Assert-True ((Get-Content -LiteralPath (Join-Path $installRoot 'professional-video-downloader.ps1') -Raw).Trim() -eq 'existing runtime sentinel') 'The refusal changed the existing runtime script.'
+        Assert-True ((Get-Content -LiteralPath (Join-Path $installRoot 'VERSION') -Raw).Trim() -eq 'existing version sentinel') 'The refusal changed the existing VERSION file.'
+        Assert-True ((Get-Content -LiteralPath (Join-Path $installRoot 'configuration.json') -Raw).Trim() -eq '{"preserve":true}') 'The refusal changed the existing configuration.'
+    }
+    finally {
+        foreach ($name in @('Test-IsAdmin','Get-PackageManager','Ensure-YtDlp','Ensure-Ffmpeg','Install-RuntimeFiles','Set-DownloaderShortcut','Start-Process')) {
+            Remove-Item ("function:\{0}" -f $name) -ErrorAction SilentlyContinue
+        }
         Remove-TestWorkspace -Path $workspace
     }
 }
@@ -893,6 +1140,9 @@ function Invoke-PipFallbackScenario {
             'yt-dlp' { return $script:YtDlpInstalled }
             default  { return [bool](Get-Command -Name $Name -ErrorAction SilentlyContinue) }
         }
+    }
+    function Get-LatestStableYtDlpRelease {
+        return [pscustomobject]@{ Tag = '2026.08.19'; Version = [version]'2026.08.19' }
     }
     function Install-Package {
         [CmdletBinding()]
@@ -1002,6 +1252,9 @@ function Invoke-PipDualRunnerScenario {
             'yt-dlp' { return $script:YtDlpInstalled }
             default  { return [bool](Get-Command -Name $Name -ErrorAction SilentlyContinue) }
         }
+    }
+    function Get-LatestStableYtDlpRelease {
+        return [pscustomobject]@{ Tag = '2026.08.19'; Version = [version]'2026.08.19' }
     }
     function Install-Package {
         [CmdletBinding()]
@@ -1231,8 +1484,136 @@ function Invoke-PipModuleFailureScenario {
     }
 }
 
+function Invoke-ReadmeBootstrapIntegrityScenarios {
+    $readmePath = Join-Path $RootPath 'README.md'
+    $readme = Get-FileText -Path $readmePath
+    $readmePin = $null
+    $readmeUrl = $null
+    $examples = @(
+        @{
+            Shell = 'PowerShell'
+            Pattern = '(?s)### PowerShell quick install\s+```powershell\s+(?<body>.*?)\s+```'
+        },
+        @{
+            Shell = 'Command Prompt'
+            Pattern = '(?s)### Command Prompt quick install\s+```bat\s+(?<body>.*?)\s+```'
+        }
+    )
+    $workspace = New-TestWorkspace
+    $validFixture = Join-Path $workspace 'verified-bootstrap.ps1'
+    $tamperedFixture = Join-Path $workspace 'tampered-bootstrap.ps1'
+    $markerPath = Join-Path $workspace 'bootstrap-executed.txt'
+    $script:ReadmeBootstrapFixturePath = $null
+    $script:ReadmeBootstrapDownloadCount = 0
+
+    function Invoke-WebRequest {
+        [CmdletBinding()]
+        param(
+            [Parameter(Mandatory)][string]$Uri,
+            [switch]$UseBasicParsing,
+            [Parameter(Mandatory)][string]$OutFile
+        )
+
+        $script:ReadmeBootstrapDownloadCount++
+        Copy-Item -LiteralPath $script:ReadmeBootstrapFixturePath -Destination $OutFile -Force -ErrorAction Stop
+    }
+
+    try {
+        foreach ($example in $examples) {
+            $match = [regex]::Match($readme, $example.Pattern)
+            Assert-True $match.Success ("The {0} quick-install example is missing." -f $example.Shell)
+            $commandLine = $match.Groups['body'].Value.Trim()
+            $commandMatch = [regex]::Match($commandLine, '^(?<host>powershell)(?<flags>.*?)\s+-Command (?<quote>["''])(?<command>.*)\k<quote>$')
+            Assert-True $commandMatch.Success ("The {0} example must run a PowerShell command." -f $example.Shell)
+            Assert-True ($commandMatch.Groups['flags'].Value -match '-NoProfile') ("The {0} example changed PowerShell profile selection." -f $example.Shell)
+            Assert-True ($commandMatch.Groups['flags'].Value -match '-ExecutionPolicy Bypass') ("The {0} example changed the bootstrap execution policy." -f $example.Shell)
+            if ($example.Shell -eq 'PowerShell') {
+                Assert-True ($commandMatch.Groups['quote'].Value -eq "'") 'The PowerShell example must quote its command without expanding variables in the caller shell.'
+            }
+            else {
+                Assert-True ($commandMatch.Groups['quote'].Value -eq '"') 'The Command Prompt example must use Windows command-line quoting.'
+            }
+
+            $command = $commandMatch.Groups['command'].Value
+            if ($commandMatch.Groups['quote'].Value -eq "'") { $command = $command.Replace("''", "'") }
+            Assert-True ($command -match 'Invoke-WebRequest\s+-Uri \$u\s+-UseBasicParsing\s+-OutFile \$p') ("The {0} example must download the bootstrap to a file." -f $example.Shell)
+            Assert-True ($command -match 'Get-FileHash\s+-LiteralPath \$p\s+-Algorithm SHA256') ("The {0} example must check the downloaded file's SHA-256." -f $example.Shell)
+            Assert-True ($command -match '& \$p') ("The {0} example must execute the verified file path." -f $example.Shell)
+            Assert-True ($command -notmatch '(?i)\|\s*iex|Invoke-Expression') ("The {0} example contains an unverified expression-execution path." -f $example.Shell)
+            Assert-True ($command -match 'Recovery from PowerShell: git clone https://github\.com/mytech-today-now/professional-video-downloader\.git; Set-Location professional-video-downloader; \.\\install\.bat') ("The {0} example is missing its manual recovery path." -f $example.Shell)
+
+            $pinMatch = [regex]::Match($command, '\$h=''(?<sha>[A-Fa-f0-9]{64})''')
+            Assert-True $pinMatch.Success ("The {0} example is missing its 64-character SHA-256 pin." -f $example.Shell)
+            $urlMatch = [regex]::Match($command, "\`$u='(?<url>[^']+/v[^/']+/install-bootstrap\.ps1)'")
+            Assert-True $urlMatch.Success ("The {0} example is missing its version-tagged bootstrap URL." -f $example.Shell)
+            Assert-True ($urlMatch.Groups['url'].Value -match '/v1\.0\.0/install-bootstrap\.ps1$') ("The {0} example changed the currently documented release tag." -f $example.Shell)
+            if ($null -eq $readmePin) {
+                $readmePin = $pinMatch.Groups['sha'].Value.ToLowerInvariant()
+                $readmeUrl = $urlMatch.Groups['url'].Value
+            }
+            else {
+                Assert-True ($pinMatch.Groups['sha'].Value.ToLowerInvariant() -eq $readmePin) 'The Windows quick-install examples have different SHA-256 pins.'
+                Assert-True ($urlMatch.Groups['url'].Value -eq $readmeUrl) 'The Windows quick-install examples use different release URLs.'
+            }
+
+            $validScript = "Set-Content -LiteralPath '{0}' -Value 'executed' -Encoding Ascii" -f $markerPath
+            $tamperedScript = "Set-Content -LiteralPath '{0}' -Value 'tampered bytes executed' -Encoding Ascii" -f $markerPath
+            Set-Content -LiteralPath $validFixture -Value $validScript -Encoding Ascii
+            Set-Content -LiteralPath $tamperedFixture -Value $tamperedScript -Encoding Ascii
+            $fixtureHash = (Get-FileHash -LiteralPath $validFixture -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+            $validCommand = $command.Replace($pinMatch.Groups['sha'].Value, $fixtureHash)
+
+            $script:ReadmeBootstrapFixturePath = $validFixture
+            $script:ReadmeBootstrapDownloadCount = 0
+            Remove-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+            & ([scriptblock]::Create($validCommand))
+            Assert-True (Test-Path -LiteralPath $markerPath -PathType Leaf) ("The {0} example did not execute valid fixture bytes." -f $example.Shell)
+            Assert-True ($script:ReadmeBootstrapDownloadCount -eq 1) ("The {0} example did not fetch the valid fixture exactly once." -f $example.Shell)
+
+            $script:ReadmeBootstrapFixturePath = $tamperedFixture
+            $script:ReadmeBootstrapDownloadCount = 0
+            Remove-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+            $tamperedError = ''
+            try { & ([scriptblock]::Create($validCommand)) } catch { $tamperedError = $_.Exception.Message }
+            Assert-True ($tamperedError -match 'SHA-256|verification failed') ("The {0} example did not reject tampered fixture bytes." -f $example.Shell)
+            Assert-True (-not (Test-Path -LiteralPath $markerPath)) ("The {0} example executed tampered bytes." -f $example.Shell)
+            Assert-True ($script:ReadmeBootstrapDownloadCount -eq 1) ("The {0} example did not download the tampered fixture exactly once." -f $example.Shell)
+
+            $script:ReadmeBootstrapFixturePath = $validFixture
+            $script:ReadmeBootstrapDownloadCount = 0
+            Remove-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
+            $missingPinCommand = $validCommand.Replace($fixtureHash, '')
+            $missingPinError = ''
+            try { & ([scriptblock]::Create($missingPinCommand)) } catch { $missingPinError = $_.Exception.Message }
+            Assert-True ($missingPinError -match 'missing or malformed') ("The {0} example did not reject a missing pin." -f $example.Shell)
+            Assert-True (-not (Test-Path -LiteralPath $markerPath)) ("The {0} example executed bytes with a missing pin." -f $example.Shell)
+            Assert-True ($script:ReadmeBootstrapDownloadCount -eq 0) ("The {0} example downloaded bytes before validating the pin." -f $example.Shell)
+        }
+
+        $rollbackPinMatch = [regex]::Match($readme, '\$expectedSha256 = ''(?<sha>[A-Fa-f0-9]{64})''')
+        Assert-True $rollbackPinMatch.Success 'The rollback procedure is missing its separately retained SHA-256 pin.'
+        Assert-True ($rollbackPinMatch.Groups['sha'].Value.ToLowerInvariant() -eq $readmePin) 'The rollback procedure and quick-install pin have drifted.'
+    }
+    finally {
+        Remove-Item function:\Invoke-WebRequest -ErrorAction SilentlyContinue
+        $script:ReadmeBootstrapFixturePath = $null
+        $script:ReadmeBootstrapDownloadCount = 0
+        Remove-TestWorkspace -Path $workspace
+    }
+}
+
+if ($ReadmeBootstrapIntegrityOnly) {
+    Write-Step 'Integration/security: README PowerShell and Command Prompt quick installs reject unverified bootstrap bytes'
+    Invoke-ReadmeBootstrapIntegrityScenarios
+    Write-Host '[PASS] README bootstrap integrity validation passed.' -ForegroundColor Green
+    return
+}
+
 Write-Step 'Positive: verified bootstrap installs Chocolatey and refreshes PATH'
 Invoke-PositiveScenario
+
+Write-Step 'Integration/security: README PowerShell and Command Prompt quick installs reject unverified bootstrap bytes'
+Invoke-ReadmeBootstrapIntegrityScenarios
 
 Write-Step 'Negative: hash mismatch fails closed'
 Invoke-HashMismatchScenario
@@ -1249,8 +1630,14 @@ Invoke-YtDlpVersionGateScenario -VersionText 'yt-dlp 2026.08.19' -ShouldFail:$fa
 Write-Step 'Negative: old yt-dlp versions fail before the installer uses them'
 Invoke-YtDlpVersionGateScenario -VersionText 'yt-dlp 2026.08.18' -ShouldFail:$true -ScenarioName 'old-version'
 
-Write-Step 'Boundary: patch-level yt-dlp versions still pass the gate'
-Invoke-YtDlpVersionGateScenario -VersionText 'yt-dlp 2026.08.19.1' -ShouldFail:$false -ScenarioName 'patch-level-version'
+Write-Step 'Boundary: newer custom yt-dlp builds are not downgraded or accepted as latest stable'
+Invoke-YtDlpVersionGateScenario -VersionText 'yt-dlp 2026.08.19.1' -ShouldFail:$true -ScenarioName 'newer-custom-version'
+
+Write-Step 'Positive/negative/boundary: latest stable readiness decisions use synthetic package versions'
+Invoke-YtDlpLatestReadinessScenarios
+
+Write-Step 'Negative/integration: refused yt-dlp readiness leaves runtime and configuration untouched'
+Invoke-InstallerYtDlpRefusalPublicationScenario
 
 Write-Step 'Boundary: prerelease yt-dlp versions at the minimum fail closed'
 Invoke-YtDlpVersionGateScenario -VersionText 'yt-dlp 2026.08.19-alpha' -ShouldFail:$true -ScenarioName 'prerelease-version'

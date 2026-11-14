@@ -5,17 +5,48 @@ with cross-platform installers, batch URL processing, structured logging, and a
 curated platform registry covering 60+ named sites plus the 1,800+ sites yt-dlp
 supports natively.
 
-powershell 
-```
-powershell -ExecutionPolicy Bypass -Command "iwr https://raw.githubusercontent.com/mytech-today-now/professional-video-downloader/v1.0.0/install-bootstrap.ps1 | iex"
+### PowerShell quick install
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command '& {$u=''https://raw.githubusercontent.com/mytech-today-now/professional-video-downloader/v1.0.0/install-bootstrap.ps1'';$h=''2aaa8a3c021f1311d5b6ff7ba003e31d756bba0cf199b6b502bf82e52c72d1b1'';$p=Join-Path $env:TEMP (''pvd-bootstrap-''+[guid]::NewGuid().ToString(''N'')+''.ps1'');try{try{if($h -notmatch ''^[0-9A-Fa-f]{64}$''){throw ''The published SHA-256 pin is missing or malformed.''};Invoke-WebRequest -Uri $u -UseBasicParsing -OutFile $p -ErrorAction Stop;if(-not(Test-Path -LiteralPath $p -PathType Leaf)){throw ''The bootstrap download did not produce a file.''};$a=(Get-FileHash -LiteralPath $p -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant();if($a -cne $h.ToLowerInvariant()){throw ''The downloaded bootstrap SHA-256 does not match the README pin.''}}catch{Write-Host ''Bootstrap verification failed. The downloaded script was not run. Recovery from PowerShell: git clone https://github.com/mytech-today-now/professional-video-downloader.git; Set-Location professional-video-downloader; .\install.bat'';throw};& $p}finally{Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue}}'
 ```
 
-cmd 
-```
-powershell -NoProfile -ExecutionPolicy Bypass -Command "irm 'https://raw.githubusercontent.com/mytech-today-now/professional-video-downloader/v1.0.0/install-bootstrap.ps1' | iex"
+### Command Prompt quick install
+
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$u='https://raw.githubusercontent.com/mytech-today-now/professional-video-downloader/v1.0.0/install-bootstrap.ps1';$h='2aaa8a3c021f1311d5b6ff7ba003e31d756bba0cf199b6b502bf82e52c72d1b1';$p=Join-Path $env:TEMP ('pvd-bootstrap-'+[guid]::NewGuid().ToString('N')+'.ps1');try{try{if($h -notmatch '^[0-9A-Fa-f]{64}$'){throw 'The published SHA-256 pin is missing or malformed.'};Invoke-WebRequest -Uri $u -UseBasicParsing -OutFile $p -ErrorAction Stop;if(-not(Test-Path -LiteralPath $p -PathType Leaf)){throw 'The bootstrap download did not produce a file.'};$a=(Get-FileHash -LiteralPath $p -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant();if($a -cne $h.ToLowerInvariant()){throw 'The downloaded bootstrap SHA-256 does not match the README pin.'}}catch{Write-Host 'Bootstrap verification failed. The downloaded script was not run. Recovery from PowerShell: git clone https://github.com/mytech-today-now/professional-video-downloader.git; Set-Location professional-video-downloader; .\install.bat';throw};& $p}finally{Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue}"
 ```
 
-> Trust boundary: these one-liners fetch `install-bootstrap.ps1` from the tagged `v1.0.0` release and execute it in the local PowerShell process. That makes the install reproducible and easier to mirror than `main`, but it still trusts downloaded PowerShell. For the lowest-risk path, clone the repo and run `install.bat` or `install.sh` locally.
+The SHA-256 value is pinned in this README on the reviewed default branch,
+separately from the mutable release tag. Do not fetch the expected value beside
+the script or from the tag itself. Update the pin only in a reviewed change
+after hashing the exact `install-bootstrap.ps1` intended for release. A missing,
+malformed, or mismatched pin stops before the bootstrap can install packages or
+request elevation. The local-clone installation path remains available:
+
+```powershell
+git clone https://github.com/mytech-today-now/professional-video-downloader.git
+Set-Location professional-video-downloader
+.\install.bat
+```
+
+For rollback, check out the previously documented `v1.0.0` tag and compare its
+bootstrap against the separately retained SHA-256 pin before running it. Keep
+the expected hash outside that mutable tag; never trust a checksum from the tag
+being verified:
+
+```powershell
+git clone -c core.autocrlf=false https://github.com/mytech-today-now/professional-video-downloader.git
+Set-Location professional-video-downloader
+git checkout v1.0.0
+$expectedSha256 = '2aaa8a3c021f1311d5b6ff7ba003e31d756bba0cf199b6b502bf82e52c72d1b1'
+$actualSha256 = (Get-FileHash -LiteralPath .\install-bootstrap.ps1 -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($actualSha256 -cne $expectedSha256) { throw 'Rollback bootstrap integrity check failed. Do not run it.' }
+.\install.bat
+```
+
+If the rollback digest does not match, stop and use the trusted local clone
+path after reviewing its source.
 
 ---
 
@@ -128,6 +159,7 @@ via `-Url`, and queued.
 | `-AllowPlaylist`          | Download every entry of a playlist/channel URL (default downloads only the first item). |
 | `-CookiesFromBrowser <b>` | Reuse an existing browser session for login-gated content. `<b>`: `chrome`, `chromium`, `edge`, `firefox`, `brave`, `opera`, `vivaldi`, `safari`. |
 | `-Impersonate`            | Enable browser TLS impersonation from the first attempt (Cloudflare-protected sites). Requires recent yt-dlp with `curl_cffi`. |
+| `-SkipYtDlpLatestReleaseCheck` | Skip the GitHub latest-release lookup for this invocation after the installed stable version passes format and minimum-version checks. This option never updates yt-dlp. |
 | `-PauseOnExit`            | Opt in to the legacy 4-second exit pause for interactive console use. |
 | `-DownloadPath <path>`    | Override the system Downloads folder for this invocation only.                  |
 
@@ -186,9 +218,53 @@ processing. Update yt-dlp with the same package manager or Python interpreter
 that installed it, then rerun. The downloader does not upgrade Python. This
 avoids changing a Python runtime shared by other applications.
 
-The release check requires HTTPS access to the GitHub API on every invocation.
-If that check, the owner update, or post-update verification fails, the
-downloader stops and reports the reason instead of using an older executable.
+Both installers also check the verified executable against GitHub's latest
+stable release before copying or launching the downloader. The Windows bootstrap
+updates only an executable verified as the per-user `yt-dlp.yt-dlp` WinGet
+package, then resolves and checks the executable again. If an older build belongs
+to Chocolatey, pip, a POSIX package manager, or an unknown owner, setup stops
+before publishing the runtime and tells you to update through that same owner.
+For example, use `choco upgrade yt-dlp -y` only when Chocolatey owns the
+executable; for pip, run `<same-python> -m pip install --upgrade yt-dlp` with the
+exact interpreter that installed it. On POSIX, use the owning package manager's
+update command. Do not switch package managers or Python interpreters.
+
+If WinGet cannot find its recorded package, repair or reinstall it with
+`winget install --id yt-dlp.yt-dlp --exact --source winget`, then rerun the
+installer. For a permission failure, retry the exact WinGet upgrade under the
+same user and scope:
+
+```powershell
+winget upgrade --id yt-dlp.yt-dlp --exact --version <required-version> --source winget --scope user
+```
+
+If an update fails after starting, the package may have changed even though the
+downloader runtime was not copied. Check `yt-dlp --version`, repair it through
+the same owner to the required stable release, and rerun setup. The installer
+does not roll back a package-manager update or replace the existing runtime on a
+readiness refusal.
+
+By default, the release check requires HTTPS access to the GitHub API on every
+invocation. If that check, the owner update, or post-update verification fails,
+the downloader stops and reports the reason instead of using an older
+executable.
+
+If GitHub access is temporarily unavailable or blocked by a managed network,
+you can explicitly skip only the latest-release lookup for one run:
+
+```powershell
+.\professional-video-downloader.ps1 -Url "https://example.com/video" -SkipYtDlpLatestReleaseCheck
+```
+
+The downloader still verifies the exact installed executable's version output,
+requires a stable version at or above its configured minimum (`2024.01.01`), and
+never updates yt-dlp on this path. It warns that release freshness was not
+checked. Passing the same switch to `install.bat` or `install.sh` skips only the
+installer's latest-release lookup; those installers still require stable
+yt-dlp `2026.08.19` or newer. Use this for managed networks only when an approved
+software-management process keeps yt-dlp current. After GitHub access is
+restored, rerun without `-SkipYtDlpLatestReleaseCheck` to resume the latest
+release check and any ownership-verified WinGet update.
 
 ---
 

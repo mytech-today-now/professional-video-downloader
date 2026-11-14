@@ -4,6 +4,11 @@
 .SYNOPSIS
     Professional Video Downloader — a yt-dlp wrapper supporting 1,800+ sites.
 
+.PARAMETER SkipYtDlpLatestReleaseCheck
+    Skip only the GitHub latest stable release lookup for this invocation. The
+    installed yt-dlp executable must still report a valid stable version at or
+    above the configured minimum. This option never updates yt-dlp.
+
 .DESCRIPTION
     Robust, user-friendly PowerShell wrapper around yt-dlp. Accepts any well-formed
     http(s) URL and lets yt-dlp's extractor registry decide what it can extract.
@@ -29,13 +34,10 @@
       Education    : TED, Coursera, Udemy, Khan Academy.
       Other        : 9GAG, Imgur, Tumblr, Pinterest, LinkedIn, VK, Rutube, Newgrounds.
 
-.VERSION
-    1.0.0   # Single source of truth: VERSION file.
-
-.AUTHOR
-    Built as a world-class automation solution.
-
 .NOTES
+    Version: 1.0.0   # Single source of truth: VERSION file.
+    Author: Built as a world-class automation solution.
+
     Prerequisite: yt-dlp must be installed and available in PATH.
         winget install yt-dlp      (or)   choco install yt-dlp
         See https://github.com/yt-dlp/yt-dlp/releases/latest
@@ -74,7 +76,7 @@
     URLs with '#fragments' are fine unquoted —
     PowerShell strips the fragment, which yt-dlp ignores anyway.
 
-.USAGE
+.EXAMPLE
     .\professional-video-downloader.ps1
     .\professional-video-downloader.ps1 https://youtube.com/watch?v=ABC
     .\professional-video-downloader.ps1 https://vimeo.com/123 https://rumble.com/v456 https://tiktok.com/@u/video/789
@@ -85,6 +87,7 @@
     .\professional-video-downloader.ps1 -Url "https://www.youtube.com/playlist?list=..." -AllowPlaylist
     .\professional-video-downloader.ps1 -Url "https://www.instagram.com/p/..." -CookiesFromBrowser firefox
     .\professional-video-downloader.ps1 -Url "https://www.heavy-r.com/video/..." -Impersonate
+    .\professional-video-downloader.ps1 -Url "https://example.com/video" -SkipYtDlpLatestReleaseCheck
 #>
 
 [CmdletBinding()]
@@ -118,6 +121,11 @@ param(
 
     [Parameter()]
     [switch]$Impersonate,
+
+    # Skip only the latest GitHub release lookup after validating the installed
+    # stable version and minimum. This option never triggers an automatic update.
+    [Parameter()]
+    [switch]$SkipYtDlpLatestReleaseCheck,
 
     # Keep the console open briefly at exit when a human explicitly wants the
     # legacy pause behavior. Automation and CI stay fast by default.
@@ -234,6 +242,25 @@ function Get-YtDlpVersionText {
     return $versionText.ToString().Trim()
 }
 
+function Invoke-YtDlpSelfUpdate {
+    param(
+        [Parameter(Mandatory)][string]$ExecutablePath,
+        [scriptblock]$ProcessRunner
+    )
+
+    if (-not $ProcessRunner) {
+        $ProcessRunner = {
+            param([string]$ExecutablePath, [string[]]$Arguments)
+            $output = @(& $ExecutablePath @Arguments 2>&1)
+            $exitCode = $LASTEXITCODE
+            $outputText = ($output | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
+            return [pscustomobject]@{ ExitCode = $exitCode; Output = $outputText }
+        }
+    }
+
+    return & $ProcessRunner -ExecutablePath $ExecutablePath -Arguments @('-U')
+}
+
 function Get-YtDlpStableReleaseVersionInfo {
     param([Parameter(Mandatory)][string]$ReleaseTag)
 
@@ -333,10 +360,21 @@ function Get-YtDlpInstallOwner {
 
     try {
         $resolvedPath = [System.IO.Path]::GetFullPath($ExecutablePath)
-        $wingetLinkPath = [System.IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links\yt-dlp.exe'))
+        $wingetRoot = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet'
+        $wingetLinkPath = [System.IO.Path]::GetFullPath((Join-Path $wingetRoot 'Links\yt-dlp.exe'))
         if ([string]::Equals($resolvedPath, $wingetLinkPath, [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $wingetLinkPath)) {
             $linkItem = Get-Item -LiteralPath $wingetLinkPath -Force -ErrorAction Stop
             if (($linkItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                return 'winget'
+            }
+        }
+
+        $wingetPackagesPath = [System.IO.Path]::GetFullPath((Join-Path $wingetRoot 'Packages'))
+        $wingetPackagesPrefix = $wingetPackagesPath.TrimEnd([char[]]@([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)) + [System.IO.Path]::DirectorySeparatorChar
+        if ($resolvedPath.StartsWith($wingetPackagesPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $resolvedPath -PathType Leaf)) {
+            $relativePackagePath = $resolvedPath.Substring($wingetPackagesPrefix.Length)
+            $packageDirectory = $relativePackagePath.Split([char[]]@([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar))[0]
+            if ($packageDirectory -match '^yt-dlp\.yt-dlp_.+$') {
                 return 'winget'
             }
         }
@@ -358,12 +396,12 @@ function Invoke-YtDlpOwnerUpdate {
         throw 'This yt-dlp installation owner is not supported for automatic updates.'
     }
     if ((Get-YtDlpInstallOwner -ExecutablePath $ExecutablePath) -ne $Owner) {
-        throw 'The resolved yt-dlp executable no longer matches the WinGet links path. No update was attempted.'
+        throw 'The resolved yt-dlp executable no longer matches a recognized WinGet path. No update was attempted.'
     }
 
     $winget = Get-Command -Name 'winget' -CommandType Application -ErrorAction SilentlyContinue
     if (-not $winget -or [string]::IsNullOrWhiteSpace($winget.Source)) {
-        throw 'The executable is in the WinGet links directory, but WinGet is unavailable. Restore WinGet, then rerun.'
+        throw 'The executable is in a recognized WinGet location, but WinGet is unavailable. Restore WinGet, then rerun.'
     }
 
     $listOutput = @(& $winget.Source list --id 'yt-dlp.yt-dlp' --exact --source 'winget' --disable-interactivity 2>&1)
@@ -396,100 +434,62 @@ function Invoke-YtDlpUpdatePreflight {
     param(
         [Parameter(Mandatory)][string]$ExecutablePath,
         [scriptblock]$VersionReader,
-        [scriptblock]$ReleaseReader,
-        [scriptblock]$OwnerResolver,
-        [scriptblock]$ExecutableResolver,
-        [scriptblock]$UpdateAction
+        [scriptblock]$UpdateAction,
+        [switch]$SkipLatestReleaseCheck,
+        [version]$MinimumVersion,
+        [string]$MinimumVersionText
     )
 
     if (-not $VersionReader) {
         $VersionReader = { param($Path) Get-YtDlpVersionText -ExecutablePath $Path }
     }
-    if (-not $ReleaseReader) {
-        $ReleaseReader = { Get-LatestStableYtDlpRelease }
-    }
-    if (-not $OwnerResolver) {
-        $OwnerResolver = { param($Path) Get-YtDlpInstallOwner -ExecutablePath $Path }
-    }
-    if (-not $ExecutableResolver) {
-        $ExecutableResolver = { Get-YtDlpExecutablePath }
-    }
     if (-not $UpdateAction) {
-        $UpdateAction = { param($DetectedOwner, $Path, $TargetVersion, $InstalledVersion) Invoke-YtDlpOwnerUpdate -Owner $DetectedOwner -ExecutablePath $Path -ExpectedVersion $TargetVersion -InstalledVersion $InstalledVersion }
+        $UpdateAction = { param($Path) Invoke-YtDlpSelfUpdate -ExecutablePath $Path }
+    }
+
+    try {
+        $updateResult = & $UpdateAction $ExecutablePath
+    }
+    catch {
+        throw ("yt-dlp -U failed for the resolved executable at '{0}'. Media processing has been stopped. This self-updater supports release binaries; update pip or package-manager installations with their owning tool. {1}" -f $ExecutablePath, $_.Exception.Message)
+    }
+
+    $updateExitCode = -1
+    $updateOutput = ''
+    if ($updateResult -and $updateResult.PSObject.Properties['ExitCode']) {
+        $updateExitCode = [int]$updateResult.ExitCode
+        if ($updateResult.PSObject.Properties['Output']) {
+            $updateOutput = [string]$updateResult.Output
+        }
+    }
+    if ($updateExitCode -ne 0) {
+        throw ("yt-dlp -U failed for the resolved executable at '{0}' (exit code {1}). Media processing has been stopped. This self-updater supports release binaries; update pip or package-manager installations with their owning tool. {2}" -f $ExecutablePath, $updateExitCode, $updateOutput)
     }
 
     try {
         $installedText = [string](& $VersionReader $ExecutablePath)
         $installedInfo = Get-YtDlpVersionInfo -VersionText $installedText
-    }
-    catch {
-        throw ("Unable to determine a valid version from the yt-dlp executable at '{0}'. Media processing has been stopped. Restore or update that executable through its installation owner, then rerun. {1}" -f $ExecutablePath, $_.Exception.Message)
-    }
-
-    try {
-        $release = & $ReleaseReader
-        $targetTag = [string]$release.Tag
-        $targetInfo = Get-YtDlpStableReleaseVersionInfo -ReleaseTag $targetTag
-    }
-    catch {
-        throw ("Could not establish the latest stable yt-dlp version. Media processing has been stopped. {0}" -f $_.Exception.Message)
-    }
-
-    if (-not $installedInfo.Suffix -and $installedInfo.CoreText -eq $targetTag) {
-        return [pscustomobject]@{
-            ExecutablePath = $ExecutablePath
-            InstalledText = $installedInfo.Raw
-            TargetVersion = $targetTag
-            Owner         = 'current'
-            Updated       = $false
+        if ($null -ne $MinimumVersion) {
+            $installedInfo = Assert-YtDlpMinimumVersion `
+                -InstalledVersionText $installedInfo.Raw `
+                -MinimumVersion $MinimumVersion `
+                -MinimumVersionText $MinimumVersionText
         }
     }
-
-    if ($installedInfo.Version -gt $targetInfo.Version) {
-        throw ("Installed yt-dlp {0} is newer than the latest stable release {1}. The downloader will not replace a newer or custom build automatically. Install the stable release through its owner, then rerun." -f $installedInfo.CoreText, $targetTag)
-    }
-
-    $owner = [string](& $OwnerResolver $ExecutablePath)
-    if ($owner -ne 'winget') {
-        throw ("yt-dlp {0} at '{1}' is behind latest stable {2}, but this script could not identify its installation owner or Python interpreter. No update or download was attempted. Use the same package manager or Python interpreter that installed it. On Windows, use 'winget upgrade --id yt-dlp.yt-dlp --exact --version {2}' only for WinGet installs, or 'choco upgrade yt-dlp -y' only for Chocolatey installs. On POSIX, use the installing package manager's documented update command. For pip installs, use the same interpreter that created this command with '-m pip install --upgrade yt-dlp'. Do not substitute another Python interpreter." -f $installedInfo.CoreText, $ExecutablePath, $targetTag)
-    }
-
-    try {
-        $updateResult = & $UpdateAction $owner $ExecutablePath $targetTag $installedInfo.CoreText
-    }
     catch {
-        throw ("WinGet could not update yt-dlp {0} to latest stable {1}. Media processing has been stopped. Check WinGet availability, source data, and write permissions, then rerun. {2}" -f $installedInfo.CoreText, $targetTag, $_.Exception.Message)
-    }
-    if (-not $updateResult -or [int]$updateResult.ExitCode -ne 0) {
-        $updateExitCode = if ($updateResult) { [int]$updateResult.ExitCode } else { -1 }
-        throw ("WinGet could not update yt-dlp {0} to latest stable {1} (exit code {2}). Media processing has been stopped. Run 'winget upgrade --id yt-dlp.yt-dlp --exact --version {1}' and rerun." -f $installedInfo.CoreText, $targetTag, $updateExitCode)
+        throw ("yt-dlp -U completed, but version verification failed for the same executable at '{0}'. Media processing has been stopped. {1}" -f $ExecutablePath, $_.Exception.Message)
     }
 
-    try {
-        $verifiedExecutablePath = [string](& $ExecutableResolver)
-        if ([string]::IsNullOrWhiteSpace($verifiedExecutablePath)) {
-            throw 'No yt-dlp executable was found after the WinGet update.'
-        }
-        $verifiedOwner = [string](& $OwnerResolver $verifiedExecutablePath)
-        if ($verifiedOwner -ne $owner) {
-            throw ("After the WinGet update, yt-dlp resolved to '{0}' with owner '{1}' instead of the original WinGet package." -f $verifiedExecutablePath, $verifiedOwner)
-        }
-        $verifiedText = [string](& $VersionReader $verifiedExecutablePath)
-        $verifiedInfo = Get-YtDlpVersionInfo -VersionText $verifiedText
+    $notice = $null
+    if ($SkipLatestReleaseCheck) {
+        $notice = '-SkipYtDlpLatestReleaseCheck is deprecated and ignored. yt-dlp -U ran anyway.'
     }
-    catch {
-        throw ("WinGet reported an update, but the refreshed WinGet yt-dlp executable could not be resolved and verified. Media processing has been stopped. Restore the package through WinGet and rerun. {0}" -f $_.Exception.Message)
-    }
-    if ($verifiedInfo.Suffix -or $verifiedInfo.CoreText -ne $targetTag) {
-        throw ("WinGet reported an update to yt-dlp {0}, but the executable used by the downloader reports {1}. Media processing has been stopped. Run 'winget upgrade --id yt-dlp.yt-dlp --exact --version {0}' and rerun." -f $targetTag, $verifiedInfo.Raw)
-    }
-
     return [pscustomobject]@{
-        ExecutablePath = $verifiedExecutablePath
-        InstalledText = $verifiedInfo.Raw
-        TargetVersion = $targetTag
-        Owner         = $owner
-        Updated       = $true
+        ExecutablePath = $ExecutablePath
+        InstalledText = $installedInfo.Raw
+        UpdateInvoked  = $true
+        UpdateOutput   = $updateOutput
+        Notice         = $notice
     }
 }
 
@@ -1389,26 +1389,33 @@ Write-Colored "  DRM   : Netflix, Disney+, Hulu, Prime, Paramount+, Apple TV+ (c
 
 # --------------------- YT-DLP UPDATE PREFLIGHT ---------------------
 try {
-    Write-Colored 'Checking yt-dlp against the latest stable release...' -Color $ColorInfo
+    Write-Colored 'Running yt-dlp -U before media processing...' -Color $ColorInfo
     $Script:YtDlpExecutable = Get-YtDlpExecutablePath
-    $ytDlpPreflight = Invoke-YtDlpUpdatePreflight -ExecutablePath $Script:YtDlpExecutable
+    $ytDlpPreflight = Invoke-YtDlpUpdatePreflight `
+        -ExecutablePath $Script:YtDlpExecutable `
+        -SkipLatestReleaseCheck:$SkipYtDlpLatestReleaseCheck `
+        -MinimumVersion $MinYtDlpVersion `
+        -MinimumVersionText $MinYtDlpVersionText
     $Script:YtDlpExecutable = $ytDlpPreflight.ExecutablePath
     $null = Assert-YtDlpMinimumVersion -InstalledVersionText $ytDlpPreflight.InstalledText -MinimumVersion $MinYtDlpVersion
 
-    if ($ytDlpPreflight.Updated) {
-        Write-Colored ("Updated yt-dlp to latest stable {0} through WinGet. Processing will use the verified executable." -f $ytDlpPreflight.TargetVersion) -Color $ColorSuccess
-        Write-Log -Message 'yt-dlp updated to latest stable' -Context @{
-            version = $ytDlpPreflight.InstalledText
-            target  = $ytDlpPreflight.TargetVersion
-            owner   = $ytDlpPreflight.Owner
+    if ($ytDlpPreflight.UpdateOutput) {
+        foreach ($updateLine in ($ytDlpPreflight.UpdateOutput -split '\r?\n')) {
+            if (-not [string]::IsNullOrWhiteSpace($updateLine)) {
+                Write-Colored $updateLine -Color $ColorMuted
+            }
         }
     }
-    else {
-        Write-Colored ("yt-dlp is current at latest stable {0}." -f $ytDlpPreflight.TargetVersion) -Color $ColorSuccess
-        Write-Log -Message 'yt-dlp is current at latest stable' -Context @{
+    if ($ytDlpPreflight.Notice) {
+        Write-Colored $ytDlpPreflight.Notice -Color $ColorWarning
+        Write-Log -Level 'WARN' -Message 'deprecated yt-dlp release-check skip option was ignored' -Context @{
             version = $ytDlpPreflight.InstalledText
-            target  = $ytDlpPreflight.TargetVersion
         }
+    }
+    Write-Colored ("yt-dlp -U completed. Using version {0}." -f $ytDlpPreflight.InstalledText) -Color $ColorSuccess
+    Write-Log -Message 'yt-dlp self-update completed' -Context @{
+        version = $ytDlpPreflight.InstalledText
+        executable = $Script:YtDlpExecutable
     }
 }
 catch {

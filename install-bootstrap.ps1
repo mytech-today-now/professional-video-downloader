@@ -125,6 +125,258 @@ function Assert-YtDlpMinimumVersion {
     return $versionInfo
 }
 
+function Get-YtDlpStableReleaseVersionInfo {
+    param([Parameter(Mandatory)][string]$ReleaseTag)
+
+    $match = [regex]::Match($ReleaseTag, '^(?<date>\d{4}\.\d{2}\.\d{2})(?:\.\d+)?$')
+    if (-not $match.Success) {
+        throw 'GitHub returned a release tag that is not a stable yt-dlp version.'
+    }
+
+    $releaseDate = [datetime]::MinValue
+    $dateParsed = [datetime]::TryParseExact(
+        $match.Groups['date'].Value,
+        'yyyy.MM.dd',
+        [System.Globalization.CultureInfo]::InvariantCulture,
+        [System.Globalization.DateTimeStyles]::None,
+        [ref]$releaseDate
+    )
+    if (-not $dateParsed) {
+        throw 'GitHub returned a yt-dlp release tag with an invalid calendar date.'
+    }
+
+    return Get-YtDlpVersionInfo -VersionText $ReleaseTag
+}
+
+function Get-LatestStableYtDlpRelease {
+    $releaseUri = 'https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest'
+    try {
+        $originalSecurityProtocol = [Net.ServicePointManager]::SecurityProtocol
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = $originalSecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            $response = Invoke-WebRequest -Uri $releaseUri -UseBasicParsing -TimeoutSec 20 -MaximumRedirection 3 -Headers @{
+                Accept = 'application/vnd.github+json'
+                'User-Agent' = 'ProfessionalVideoDownloader'
+            } -ErrorAction Stop
+        }
+        finally {
+            [Net.ServicePointManager]::SecurityProtocol = $originalSecurityProtocol
+        }
+        if ($null -eq $response) {
+            throw 'GitHub returned no response object.'
+        }
+
+        $statusProperty = $response.PSObject.Properties['StatusCode']
+        $contentProperty = $response.PSObject.Properties['Content']
+        if (-not $statusProperty -or -not $contentProperty -or $statusProperty.Value -isnot [int] -or $contentProperty.Value -isnot [string]) {
+            throw 'GitHub returned a malformed HTTP response.'
+        }
+        if ($statusProperty.Value -ne 200) {
+            throw ("GitHub returned HTTP status {0}." -f $statusProperty.Value)
+        }
+        if (-not $contentProperty.Value -or $contentProperty.Value.Length -gt 1MB) {
+            throw 'GitHub returned an empty or unexpectedly large release response.'
+        }
+
+        $release = $contentProperty.Value | ConvertFrom-Json -ErrorAction Stop
+        if ($null -eq $release -or $release -is [System.Array] -or $release -is [string]) {
+            throw 'GitHub returned release data that was not a JSON object.'
+        }
+        $tagProperty = $release.PSObject.Properties['tag_name']
+        $draftProperty = $release.PSObject.Properties['draft']
+        $prereleaseProperty = $release.PSObject.Properties['prerelease']
+        if (-not $tagProperty -or -not $draftProperty -or -not $prereleaseProperty) {
+            throw 'GitHub release data is missing tag_name, draft, or prerelease.'
+        }
+        if ($tagProperty.Value -isnot [string] -or $draftProperty.Value -isnot [bool] -or $prereleaseProperty.Value -isnot [bool]) {
+            throw 'GitHub release data has invalid tag_name, draft, or prerelease types.'
+        }
+        if ($draftProperty.Value -or $prereleaseProperty.Value) {
+            throw 'GitHub latest release endpoint returned a draft or prerelease.'
+        }
+
+        $versionInfo = Get-YtDlpStableReleaseVersionInfo -ReleaseTag $tagProperty.Value
+        return [pscustomobject]@{ Tag = $tagProperty.Value; Version = $versionInfo.Version }
+    }
+    catch {
+        throw ("Unable to retrieve and validate the latest stable yt-dlp release from GitHub. Check network access and rerun. {0}" -f $_.Exception.Message)
+    }
+}
+
+function Get-YtDlpExecutablePath {
+    $command = Get-Command -Name 'yt-dlp' -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if (-not $command -or [string]::IsNullOrWhiteSpace($command.Source)) {
+        throw 'Unable to resolve the yt-dlp application executable from PATH.'
+    }
+
+    return [System.IO.Path]::GetFullPath($command.Source)
+}
+
+function Get-YtDlpVersionText {
+    param([Parameter(Mandatory)][string]$ExecutablePath)
+
+    $versionText = Invoke-Capture $ExecutablePath @('--version')
+    if ([string]::IsNullOrWhiteSpace($versionText)) {
+        throw 'The yt-dlp executable returned no version text.'
+    }
+
+    return $versionText.Trim()
+}
+
+function Invoke-YtDlpSelfUpdate {
+    param(
+        [Parameter(Mandatory)][string]$ExecutablePath,
+        [scriptblock]$ProcessRunner
+    )
+
+    if (-not $ProcessRunner) {
+        $ProcessRunner = {
+            param([string]$ExecutablePath, [string[]]$Arguments)
+            $output = @(& $ExecutablePath @Arguments 2>&1)
+            $exitCode = $LASTEXITCODE
+            $outputText = ($output | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
+            return [pscustomobject]@{ ExitCode = $exitCode; Output = $outputText }
+        }
+    }
+
+    return & $ProcessRunner -ExecutablePath $ExecutablePath -Arguments @('-U')
+}
+
+function Get-YtDlpInstallOwner {
+    param([Parameter(Mandatory)][string]$ExecutablePath)
+
+    if ([System.Environment]::OSVersion.Platform -ne [System.PlatformID]::Win32NT -or [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        return 'unknown'
+    }
+
+    try {
+        $resolvedPath = [System.IO.Path]::GetFullPath($ExecutablePath)
+        $wingetRoot = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet'
+        $wingetLinkPath = [System.IO.Path]::GetFullPath((Join-Path $wingetRoot 'Links\yt-dlp.exe'))
+        if ([string]::Equals($resolvedPath, $wingetLinkPath, [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $wingetLinkPath)) {
+            $linkItem = Get-Item -LiteralPath $wingetLinkPath -Force -ErrorAction Stop
+            if (($linkItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                return 'winget'
+            }
+        }
+
+        $wingetPackagesPath = [System.IO.Path]::GetFullPath((Join-Path $wingetRoot 'Packages'))
+        $wingetPackagesPrefix = $wingetPackagesPath.TrimEnd([char[]]@([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)) + [System.IO.Path]::DirectorySeparatorChar
+        if ($resolvedPath.StartsWith($wingetPackagesPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $resolvedPath -PathType Leaf)) {
+            $relativePackagePath = $resolvedPath.Substring($wingetPackagesPrefix.Length)
+            $packageDirectory = $relativePackagePath.Split([char[]]@([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar))[0]
+            if ($packageDirectory -match '^yt-dlp\.yt-dlp_.+$') {
+                return 'winget'
+            }
+        }
+    }
+    catch {
+        return 'unknown'
+    }
+
+    return 'unknown'
+}
+
+function Invoke-YtDlpOwnerUpdate {
+    param(
+        [Parameter(Mandatory)][string]$Owner,
+        [Parameter(Mandatory)][string]$ExecutablePath,
+        [Parameter(Mandatory)][string]$ExpectedVersion,
+        [Parameter(Mandatory)][string]$InstalledVersion
+    )
+
+    if ($Owner -ne 'winget' -or (Get-YtDlpInstallOwner -ExecutablePath $ExecutablePath) -ne 'winget') {
+        throw 'The resolved yt-dlp executable is not in a recognized WinGet location. No update was attempted.'
+    }
+
+    $winget = Get-Command -Name 'winget' -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if (-not $winget -or [string]::IsNullOrWhiteSpace($winget.Source)) {
+        throw 'WinGet is unavailable for the verified WinGet-owned yt-dlp executable.'
+    }
+
+    $listOutput = @(& $winget.Source list --id 'yt-dlp.yt-dlp' --exact --source 'winget' --disable-interactivity 2>&1)
+    $listExitCode = $LASTEXITCODE
+    $listText = $listOutput -join "`n"
+    if ($listExitCode -ne 0 -or $listText -notmatch '(?i)yt-dlp\.yt-dlp') {
+        throw ("WinGet could not find or verify the installed yt-dlp.yt-dlp package. {0}" -f $listText)
+    }
+
+    Write-Info2 ("Updating yt-dlp {0} to latest stable {1} through WinGet..." -f $InstalledVersion, $ExpectedVersion)
+    $updateOutput = @(& $winget.Source upgrade --id 'yt-dlp.yt-dlp' --exact --version $ExpectedVersion --source 'winget' --scope 'user' --silent --accept-package-agreements --accept-source-agreements --disable-interactivity 2>&1)
+    $updateExitCode = $LASTEXITCODE
+    return [pscustomobject]@{ ExitCode = $updateExitCode; Output = ($updateOutput -join "`n") }
+}
+
+function Confirm-YtDlpReadiness {
+    param(
+        [Parameter(Mandatory)][string]$ExecutablePath,
+        [switch]$SkipLatestReleaseCheck,
+        [scriptblock]$VersionReader,
+        [scriptblock]$UpdateAction
+    )
+
+    if (-not $VersionReader) { $VersionReader = { param($Path) Get-YtDlpVersionText -ExecutablePath $Path } }
+    if (-not $UpdateAction) { $UpdateAction = { param($Path) Invoke-YtDlpSelfUpdate -ExecutablePath $Path } }
+
+    Write-Info2 'Running yt-dlp -U on the resolved executable...'
+    try {
+        $updateResult = & $UpdateAction $ExecutablePath
+    }
+    catch {
+        throw ("yt-dlp -U failed for '{0}'. No runtime files were copied. This self-updater supports release binaries; update pip or package-manager installations with their owning tool. {1}" -f $ExecutablePath, $_.Exception.Message)
+    }
+
+    $updateExitCode = -1
+    $updateOutput = ''
+    if ($updateResult -and $updateResult.PSObject.Properties['ExitCode']) {
+        $updateExitCode = [int]$updateResult.ExitCode
+        if ($updateResult.PSObject.Properties['Output']) { $updateOutput = [string]$updateResult.Output }
+    }
+    if ($updateExitCode -ne 0) {
+        throw ("yt-dlp -U failed for '{0}' (exit code {1}). No runtime files were copied. This self-updater supports release binaries; update pip or package-manager installations with their owning tool. {2}" -f $ExecutablePath, $updateExitCode, $updateOutput)
+    }
+
+    try {
+        $installedText = [string](& $VersionReader $ExecutablePath)
+        $installedInfo = Get-YtDlpVersionInfo -VersionText $installedText
+        $installedInfo = Assert-YtDlpMinimumVersion -InstalledVersionText $installedInfo.Raw -MinimumVersion $MinYtDlpVersion
+    }
+    catch {
+        throw ("yt-dlp -U completed, but version verification failed for the same executable at '{0}'. No runtime files were copied. {1}" -f $ExecutablePath, $_.Exception.Message)
+    }
+
+    $notice = $null
+    if ($SkipLatestReleaseCheck) {
+        $notice = '-SkipYtDlpLatestReleaseCheck is deprecated and ignored. yt-dlp -U ran anyway.'
+    }
+
+    return [pscustomobject]@{ ExecutablePath = $ExecutablePath; InstalledText = $installedInfo.Raw; UpdateInvoked = $true; UpdateOutput = $updateOutput; Notice = $notice }
+}
+
+function Test-SkipYtDlpLatestReleaseCheck {
+    param([string[]]$Arguments)
+
+    foreach ($argument in $Arguments) {
+        if ($argument -match '(?i)^-SkipYtDlpLatestReleaseCheck(?::(?:\$?true|1))?$') {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Confirm-YtDlpInstalledReadiness {
+    param([switch]$SkipLatestReleaseCheck)
+
+    $executablePath = Get-YtDlpExecutablePath
+    $readiness = Confirm-YtDlpReadiness -ExecutablePath $executablePath -SkipLatestReleaseCheck:$SkipLatestReleaseCheck
+    if ($readiness.Notice) {
+        Write-Warn2 $readiness.Notice
+    }
+    return $readiness
+}
+
 function Write-Step  { param([string]$m) Write-Host "[STEP] $m" -ForegroundColor Cyan }
 function Write-Ok    { param([string]$m) Write-Host "[ OK ] $m" -ForegroundColor Green }
 function Write-Info2 { param([string]$m) Write-Host "[INFO] $m" -ForegroundColor Gray }
@@ -398,43 +650,48 @@ function Install-Package {
 }
 
 function Ensure-YtDlp {
+    param([switch]$SkipLatestReleaseCheck)
+
     Write-Step 'Checking yt-dlp'
-    if (Test-Command 'yt-dlp') {
-        $v = Invoke-Capture 'yt-dlp' @('--version')
-        if (-not $v) { $v = 'unknown' }
-        $versionInfo = Assert-YtDlpMinimumVersion -InstalledVersionText $v -MinimumVersion $MinYtDlpVersion
-        Write-Ok ("yt-dlp already installed: {0}" -f $versionInfo.Raw)
-        return
-    }
-    Write-Info2 'yt-dlp not found; installing...'
-    if (Install-Package -WingetId 'yt-dlp.yt-dlp' -ChocoId 'yt-dlp' -DisplayName 'yt-dlp') {
-        Update-SessionPath
-        if (Test-Command 'yt-dlp') {
-            $v = Invoke-Capture 'yt-dlp' @('--version')
-            if (-not $v) { $v = 'unknown' }
-            $versionInfo = Assert-YtDlpMinimumVersion -InstalledVersionText $v -MinimumVersion $MinYtDlpVersion
-            Write-Ok ("yt-dlp installed: {0}" -f $versionInfo.Raw)
-            return
+    $wasInstalled = Test-Command 'yt-dlp'
+    $pipRunner = $null
+    if (-not $wasInstalled) {
+        Write-Info2 'yt-dlp not found; installing...'
+        if (Install-Package -WingetId 'yt-dlp.yt-dlp' -ChocoId 'yt-dlp' -DisplayName 'yt-dlp') {
+            Update-SessionPath
+        }
+
+        if (-not (Test-Command 'yt-dlp')) {
+            # pip fallback (requires Python 3.10+).
+            $pipRunner = Ensure-Python
+            if (-not $pipRunner) {
+                throw 'Python installation failed.'
+            }
+            Write-Info2 ("Falling back to {0} -m pip install --user --upgrade yt-dlp" -f $pipRunner.Runner)
+            & $pipRunner.Runner -m pip install --user --upgrade yt-dlp 2>&1 | ForEach-Object { Write-Host "  $_" }
+            if ($LASTEXITCODE -ne 0) {
+                throw ("{0} -m pip install failed with exit code {1}." -f $pipRunner.Runner, $LASTEXITCODE)
+            }
+            Update-SessionPath
         }
     }
-    # pip fallback (requires Python 3.10+).
-    $pipRunner = Ensure-Python
-    if (-not $pipRunner) {
-        throw 'Python installation failed.'
-    }
-    Write-Info2 ("Falling back to {0} -m pip install --user --upgrade yt-dlp" -f $pipRunner.Runner)
-    & $pipRunner.Runner -m pip install --user --upgrade yt-dlp 2>&1 | ForEach-Object { Write-Host "  $_" }
-    if ($LASTEXITCODE -ne 0) {
-        throw ("{0} -m pip install failed with exit code {1}." -f $pipRunner.Runner, $LASTEXITCODE)
-    }
-    Update-SessionPath
     if (-not (Test-Command 'yt-dlp')) {
-        throw ("yt-dlp installation failed via {0} -m pip." -f $pipRunner.Runner)
+        if ($pipRunner) {
+            throw ("yt-dlp installation failed via {0} -m pip." -f $pipRunner.Runner)
+        }
+        throw 'yt-dlp installation failed.'
     }
-    $v = Invoke-Capture 'yt-dlp' @('--version')
-    if (-not $v) { $v = 'unknown' }
-    $versionInfo = Assert-YtDlpMinimumVersion -InstalledVersionText $v -MinimumVersion $MinYtDlpVersion
-    Write-Ok ("yt-dlp installed via {0} -m pip: {1}" -f $pipRunner.Runner, $versionInfo.Raw)
+
+    $readiness = Confirm-YtDlpInstalledReadiness -SkipLatestReleaseCheck:$SkipLatestReleaseCheck
+    if ($wasInstalled) {
+        Write-Ok ("yt-dlp already installed: {0}" -f $readiness.InstalledText)
+    }
+    elseif ($pipRunner) {
+        Write-Ok ("yt-dlp installed via {0} -m pip: {1}" -f $pipRunner.Runner, $readiness.InstalledText)
+    }
+    else {
+        Write-Ok ("yt-dlp installed: {0}" -f $readiness.InstalledText)
+    }
 }
 
 function Ensure-Ffmpeg {
@@ -583,7 +840,12 @@ function Invoke-Installer {
             Write-Ok ("Package manager available: {0}" -f (Get-PackageManager))
         }
 
-        Ensure-YtDlp
+        if (Test-SkipYtDlpLatestReleaseCheck -Arguments $Forwarded) {
+            Ensure-YtDlp -SkipLatestReleaseCheck
+        }
+        else {
+            Ensure-YtDlp
+        }
         Ensure-Ffmpeg
 
         Write-Step 'Copying runtime files'

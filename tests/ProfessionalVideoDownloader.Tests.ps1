@@ -48,9 +48,9 @@ function Get-MainScriptHeaderVersion {
         [Parameter(Mandatory)][string]$ScriptText
     )
 
-    $match = [regex]::Match($ScriptText, '(?ms)^\s*\.VERSION\s*$\s*(?<version>[^\s#]+)')
+    $match = [regex]::Match($ScriptText, '(?im)^\s*Version:\s*(?<version>[^\s#]+)')
     if (-not $match.Success) {
-        throw "Could not find .VERSION header in $ScriptPath"
+        throw "Could not find version metadata in $ScriptPath"
     }
 
     return $match.Groups['version'].Value.Trim()
@@ -586,6 +586,48 @@ function New-YtDlpPreflightTestDependencies {
     }
 }
 
+function Invoke-YtDlpInstallOwnerScenarios {
+    if ([System.Environment]::OSVersion.Platform -ne [System.PlatformID]::Win32NT) {
+        return
+    }
+
+    $workspace = New-TestWorkspace
+    $previousLocalAppData = $env:LOCALAPPDATA
+    try {
+        $env:LOCALAPPDATA = $workspace
+        $packageDirectory = Join-Path $workspace 'Microsoft\WinGet\Packages\yt-dlp.yt-dlp_Microsoft.Winget.Source_8wekyb3d8bbwe'
+        New-Item -ItemType Directory -Path $packageDirectory -Force | Out-Null
+        $packageExecutable = Join-Path $packageDirectory 'yt-dlp.exe'
+        Set-Content -LiteralPath $packageExecutable -Value 'fixture' -Encoding Ascii
+
+        $packageOwner = Get-YtDlpInstallOwner -ExecutablePath $packageExecutable
+        Assert-True ($packageOwner -eq 'winget') 'An executable inside the exact per-user WinGet package directory should be recognized as WinGet-owned.'
+
+        $otherPackageDirectory = Join-Path $workspace 'Microsoft\WinGet\Packages\yt-dlp.other-package_Microsoft.Winget.Source_8wekyb3d8bbwe'
+        New-Item -ItemType Directory -Path $otherPackageDirectory -Force | Out-Null
+        $otherExecutable = Join-Path $otherPackageDirectory 'yt-dlp.exe'
+        Set-Content -LiteralPath $otherExecutable -Value 'fixture' -Encoding Ascii
+        $otherOwner = Get-YtDlpInstallOwner -ExecutablePath $otherExecutable
+        Assert-True ($otherOwner -eq 'unknown') 'A similarly named WinGet package must not be treated as yt-dlp.yt-dlp.'
+
+        $outsideDirectory = Join-Path $workspace 'yt-dlp.yt-dlp_Microsoft.Winget.Source_8wekyb3d8bbwe'
+        New-Item -ItemType Directory -Path $outsideDirectory -Force | Out-Null
+        $outsideExecutable = Join-Path $outsideDirectory 'yt-dlp.exe'
+        Set-Content -LiteralPath $outsideExecutable -Value 'fixture' -Encoding Ascii
+        $outsideOwner = Get-YtDlpInstallOwner -ExecutablePath $outsideExecutable
+        Assert-True ($outsideOwner -eq 'unknown') 'A matching directory name outside the WinGet Packages root must remain unknown.'
+    }
+    finally {
+        if ($null -eq $previousLocalAppData) {
+            Remove-Item Env:LOCALAPPDATA -ErrorAction SilentlyContinue
+        }
+        else {
+            $env:LOCALAPPDATA = $previousLocalAppData
+        }
+        Remove-TestWorkspace -Path $workspace
+    }
+}
+
 function Invoke-YtDlpUpdatePreflightScenarios {
     $executablePath = Join-Path ([System.IO.Path]::GetTempPath()) 'fake-yt-dlp.exe'
     $state = @{ ExecutablePath = $executablePath; Version = '2026.08.19'; VersionCalls = 0; UpdateCalls = 0 }
@@ -674,8 +716,10 @@ function Invoke-YtDlpUpdatePreflightScenarios {
 
     $state = @{ ExecutablePath = $executablePath; Version = '2026.01.01'; VersionCalls = 0; UpdateCalls = 0 }
     $dependencies = New-YtDlpPreflightTestDependencies -State $state
-    $unavailableReleaseReader = { throw 'GitHub unavailable in offline test.' }
+    $releaseState = @{ Calls = 0 }
+    $unavailableReleaseReader = { $releaseState.Calls++; throw 'GitHub unavailable in offline test.' }.GetNewClosure()
     $releaseFailureRejected = $false
+    $releaseFailureMessage = ''
     try {
         $null = Invoke-YtDlpUpdatePreflight -ExecutablePath $executablePath `
             -VersionReader $dependencies.VersionReader `
@@ -686,8 +730,11 @@ function Invoke-YtDlpUpdatePreflightScenarios {
     }
     catch {
         $releaseFailureRejected = $_.Exception.Message -match 'Could not establish the latest stable yt-dlp version'
+        $releaseFailureMessage = $_.Exception.Message
     }
     Assert-True $releaseFailureRejected 'Unavailable latest-release metadata should stop preflight.'
+    Assert-True ($releaseFailureMessage -match 'SkipYtDlpLatestReleaseCheck') 'Default failure should explain the explicit recovery switch.'
+    Assert-True ($releaseState.Calls -eq 1) 'Default behavior must perform the latest-release lookup.'
     Assert-True ($state.UpdateCalls -eq 0) 'Release lookup failure must stop before an installation update.'
 
     $workspace = New-TestWorkspace
@@ -777,6 +824,85 @@ function Invoke-YtDlpUpdatePreflightScenarios {
     }
     finally {
         Remove-TestWorkspace -Path $workspace
+    }
+}
+
+function Invoke-YtDlpLatestReleaseSkipScenarios {
+    Clear-TestState
+
+    $executablePath = Join-Path ([System.IO.Path]::GetTempPath()) 'fake-yt-dlp.exe'
+    $state = @{ ExecutablePath = $executablePath; Version = '2026.01.01'; VersionCalls = 0; UpdateCalls = 0; OwnerCalls = 0 }
+    $dependencies = New-YtDlpPreflightTestDependencies -State $state
+    $releaseState = @{ Calls = 0 }
+    $untrustedReleaseReader = {
+        $releaseState.Calls++
+        return [pscustomobject]@{ Tag = '2026.08.19-rc1' }
+    }.GetNewClosure()
+    $ownerResolver = {
+        param($Path)
+        $State.OwnerCalls++
+        if ($Path -ne $State.ExecutablePath) {
+            throw 'Owner check used a different executable path.'
+        }
+        return 'winget'
+    }.GetNewClosure()
+
+    $offline = Invoke-YtDlpUpdatePreflight -ExecutablePath $executablePath `
+        -VersionReader $dependencies.VersionReader `
+        -ReleaseReader $untrustedReleaseReader `
+        -OwnerResolver $ownerResolver `
+        -ExecutableResolver $dependencies.ExecutableResolver `
+        -UpdateAction $dependencies.UpdateAction `
+        -SkipLatestReleaseCheck `
+        -MinimumVersion ([version]'2024.01.01') `
+        -MinimumVersionText '2024.01.01'
+
+    Assert-True $offline.LatestReleaseCheckSkipped 'The result should identify the explicitly skipped latest-release check.'
+    Assert-True (-not $offline.Updated) 'Skipping release lookup must never update yt-dlp.'
+    Assert-True ($offline.ExecutablePath -eq $executablePath) 'The skip path must preserve the exact resolved executable.'
+    Assert-True ($offline.InstalledText -eq 'yt-dlp 2026.01.01') 'The skip path should return the locally verified installed version.'
+    Assert-True ($releaseState.Calls -eq 0) 'The skip path must not call the release reader or accept its untrusted metadata.'
+    Assert-True ($state.OwnerCalls -eq 0) 'The skip path must not enter automatic-update owner resolution.'
+    Assert-True ($state.UpdateCalls -eq 0) 'The skip path must not invoke an automatic update.'
+    Assert-True ($state.VersionCalls -eq 1) 'The skip path should verify the installed version exactly once.'
+    Assert-True ($script:WebRequestCalls.Count -eq 0) 'The skip path must not make a network request.'
+    Assert-True ($offline.Notice -match 'lookup was skipped at your request') 'The user-facing notice must explain that the GitHub lookup was skipped.'
+    Assert-True ($offline.Notice -match 'rerun without -SkipYtDlpLatestReleaseCheck') 'The user-facing notice must explain how to restore the normal release check.'
+
+    $mainScriptPath = Join-Path $RootPath 'professional-video-downloader.ps1'
+    $mainText = Get-FileText -Path $mainScriptPath
+    Assert-True ($mainText.Contains('Write-Colored $ytDlpPreflight.Notice -Color $ColorWarning')) 'The preflight notice must be printed to the user.'
+
+    foreach ($badVersion in @('invalid output', '2023.12.31', '2026.01.01-dev')) {
+        $state = @{ ExecutablePath = $executablePath; Version = $badVersion; VersionCalls = 0; UpdateCalls = 0; OwnerCalls = 0 }
+        $dependencies = New-YtDlpPreflightTestDependencies -State $state
+        $releaseState = @{ Calls = 0 }
+        $unusedReleaseReader = { $releaseState.Calls++; return [pscustomobject]@{ Tag = '2026.08.19-rc1' } }.GetNewClosure()
+        $invalidOwnerResolver = {
+            param($Path)
+            $State.OwnerCalls++
+            return 'winget'
+        }.GetNewClosure()
+        $rejected = $false
+        try {
+            $null = Invoke-YtDlpUpdatePreflight -ExecutablePath $executablePath `
+                -VersionReader $dependencies.VersionReader `
+                -ReleaseReader $unusedReleaseReader `
+                -OwnerResolver $invalidOwnerResolver `
+                -ExecutableResolver $dependencies.ExecutableResolver `
+                -UpdateAction $dependencies.UpdateAction `
+                -SkipLatestReleaseCheck `
+                -MinimumVersion ([version]'2024.01.01') `
+                -MinimumVersionText '2024.01.01'
+        }
+        catch {
+            $rejected = $true
+        }
+
+        Assert-True $rejected ("Offline mode should reject installed yt-dlp version text '{0}'." -f $badVersion)
+        Assert-True ($releaseState.Calls -eq 0) 'Rejected local versions must stop before any release lookup.'
+        Assert-True ($state.OwnerCalls -eq 0) 'Rejected local versions must stop before owner resolution.'
+        Assert-True ($state.UpdateCalls -eq 0) 'Rejected local versions must stop before an update.'
     }
 }
 
@@ -1047,7 +1173,14 @@ function Assert-StaticMetadata {
     Assert-True ($mainText -match [regex]::Escape('Get-ProjectVersion -RootPath $PSScriptRoot')) 'Main script does not read VERSION at runtime.'
     Assert-True ($mainText -match [regex]::Escape('Get-DownloaderStateRoot')) 'Main script does not resolve writable runtime state separately from the install root.'
     Assert-True ($mainText -match [regex]::Escape('$Script:YtDlpExecutable = $ytDlpPreflight.ExecutablePath')) 'Main script does not use the executable path refreshed and verified by yt-dlp preflight.'
-    $preflightPosition = $mainText.IndexOf('Invoke-YtDlpUpdatePreflight -ExecutablePath')
+    Assert-True ($mainText -match [regex]::Escape('[switch]$SkipYtDlpLatestReleaseCheck')) 'Main script does not expose the explicit latest-release skip switch.'
+    Assert-True ($mainText -match [regex]::Escape('Write-Colored $ytDlpPreflight.Notice -Color $ColorWarning')) 'Main script does not visibly warn when the latest-release check is skipped.'
+    $parameterHelp = Get-Help -Name $mainScriptPath -Parameter SkipYtDlpLatestReleaseCheck
+    $parameterHelpText = ($parameterHelp.Description | ForEach-Object { $_.Text }) -join ' '
+    Assert-True ($parameterHelpText -match 'valid stable version') 'PowerShell help does not explain the version checks required by the skip option.'
+    Assert-True ($readme -match [regex]::Escape('-SkipYtDlpLatestReleaseCheck')) 'README does not document the explicit latest-release recovery option.'
+    Assert-True ($readme -match 'managed networks only when an approved') 'README does not state the managed-network condition for offline use.'
+    $preflightPosition = $mainText.IndexOf('$ytDlpPreflight = Invoke-YtDlpUpdatePreflight')
     $downloadPosition = $mainText.IndexOf('# --------------------- DOWNLOAD EXECUTION')
     Assert-True ($preflightPosition -ge 0 -and $preflightPosition -lt $downloadPosition) 'yt-dlp preflight must run before the download execution section.'
     Assert-True ($mainText -match [regex]::Escape('& $Script:YtDlpExecutable @Arguments')) 'Downloads do not use the executable resolved and verified by preflight.'
@@ -1104,6 +1237,14 @@ Describe 'Downloader helpers' {
 
     It 'covers the offline yt-dlp stable-release update preflight and failure boundaries' {
         Invoke-YtDlpUpdatePreflightScenarios
+    }
+
+    It 'recognizes yt-dlp inside the per-user WinGet Packages directory only' {
+        Invoke-YtDlpInstallOwnerScenarios
+    }
+
+    It 'allows an explicit latest-release skip only for a valid stable version at or above the minimum' {
+        Invoke-YtDlpLatestReleaseSkipScenarios
     }
 
     It 'covers the opt-in exit pause gate' {

@@ -64,9 +64,9 @@ function Get-MainScriptHeaderVersion {
         [Parameter(Mandatory)][string]$ScriptText
     )
 
-    $match = [regex]::Match($ScriptText, '(?ms)^\s*\.VERSION\s*$\s*(?<version>[^\s#]+)')
+    $match = [regex]::Match($ScriptText, '(?im)^\s*Version:\s*(?<version>[^\s#]+)')
     if (-not $match.Success) {
-        throw "Could not find .VERSION header in $ScriptPath"
+        throw "Could not find version metadata in $ScriptPath"
     }
 
     return $match.Groups['version'].Value.Trim()
