@@ -5,5 +5,6 @@
 - Replaced remote bootstrap README examples with clone-based Windows and POSIX installer instructions.
 - Removed stale site-count language from script help and clarified that yt-dlp extractors and target content determine site support.
 - Added README guidance for issues, contributions, validation, and the absence of checked-in license terms.
+- Linked the README quick start to the tagged GitHub release package.
 - Updated README-focused installation checks and the Pester 5 validation runner.
 - Added ignore rules for runtime logs and local test artifacts.

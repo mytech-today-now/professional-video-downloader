@@ -16,9 +16,7 @@ The script runs with Windows PowerShell 5.1 or later on Windows, and PowerShell
 
 ## Quick start
 
-There is no published GitHub release or version tag yet. Clone the repository
-and run the installer for your platform. The version recorded in this checkout
-is in [`VERSION`](VERSION).
+Download the `v1.0.1` package from the [GitHub release](https://github.com/mytech-today-now/professional-video-downloader/releases/tag/v1.0.1), extract it, and run the installer for your platform. To install from source, clone the repository and run the matching installer. The version is recorded in [`VERSION`](VERSION).
 
 ### Windows
 
