@@ -213,12 +213,10 @@ function Assert-StaticVersionSurface {
     Assert-True ($shell -match [regex]::Escape('Professional Video Downloader v${APP_VERSION} - Setup')) 'POSIX installer banner does not use the shared version placeholder.'
     Assert-True ($readme -match [regex]::Escape('`VERSION` is the single source of truth')) 'README no longer describes VERSION as the source of truth.'
     Assert-True ($readme -match [regex]::Escape('tests/version-sync.ps1')) 'README does not point at the version validation test.'
-    Assert-True ($readme -match [regex]::Escape("https://raw.githubusercontent.com/mytech-today-now/professional-video-downloader/v$version/install-bootstrap.ps1")) 'README install example is not pinned to the current release tag.'
-    Assert-True ($readme -notmatch 'refs/heads/main') 'README still references the moving main branch in the install example.'
-    Assert-True ($readme -match [regex]::Escape('install-bootstrap.ps1')) 'README install example no longer names the bootstrap script.'
-    $quickInstallExampleCount = [regex]::Matches($readme, [regex]::Escape('powershell -NoProfile -ExecutionPolicy Bypass -Command')).Count
-    Assert-True ($quickInstallExampleCount -ge 2) 'README must retain both Windows PowerShell and Command Prompt install examples.'
-    Assert-True ($readme -match [regex]::Escape('powershell -NoProfile -ExecutionPolicy Bypass -Command')) 'README lost the Command Prompt install example.'
+    Assert-True ($readme -match [regex]::Escape('git clone https://github.com/mytech-today-now/professional-video-downloader.git')) 'README does not provide the repository clone command.'
+    Assert-True ($readme -match [regex]::Escape('.\install.bat')) 'README does not provide the Windows installer command.'
+    Assert-True ($readme -match [regex]::Escape('chmod +x ./install.sh')) 'README does not provide the POSIX installer command.'
+    Assert-True ($readme -notmatch 'raw\.githubusercontent\.com/mytech-today-now/professional-video-downloader/v[^/]+/install-bootstrap\.ps1') 'README points the installer example at an unverified release tag.'
 
     return $version
 }

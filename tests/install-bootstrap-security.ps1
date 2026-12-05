@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$RootPath,
-    [switch]$ReadmeBootstrapIntegrityOnly
+    [switch]$ReadmeInstallInstructionsOnly
 )
 
 Set-StrictMode -Version 3.0
@@ -1330,136 +1330,30 @@ function Invoke-PipModuleFailureScenario {
     }
 }
 
-function Invoke-ReadmeBootstrapIntegrityScenarios {
-    $readmePath = Join-Path $RootPath 'README.md'
-    $readme = Get-FileText -Path $readmePath
-    $readmePin = $null
-    $readmeUrl = $null
-    $examples = @(
-        @{
-            Shell = 'PowerShell'
-            Pattern = '(?s)### PowerShell quick install\s+```powershell\s+(?<body>.*?)\s+```'
-        },
-        @{
-            Shell = 'Command Prompt'
-            Pattern = '(?s)### Command Prompt quick install\s+```bat\s+(?<body>.*?)\s+```'
-        }
-    )
-    $workspace = New-TestWorkspace
-    $validFixture = Join-Path $workspace 'verified-bootstrap.ps1'
-    $tamperedFixture = Join-Path $workspace 'tampered-bootstrap.ps1'
-    $markerPath = Join-Path $workspace 'bootstrap-executed.txt'
-    $script:ReadmeBootstrapFixturePath = $null
-    $script:ReadmeBootstrapDownloadCount = 0
-
-    function Invoke-WebRequest {
-        [CmdletBinding()]
-        param(
-            [Parameter(Mandatory)][string]$Uri,
-            [switch]$UseBasicParsing,
-            [Parameter(Mandatory)][string]$OutFile
-        )
-
-        $script:ReadmeBootstrapDownloadCount++
-        Copy-Item -LiteralPath $script:ReadmeBootstrapFixturePath -Destination $OutFile -Force -ErrorAction Stop
-    }
-
-    try {
-        foreach ($example in $examples) {
-            $match = [regex]::Match($readme, $example.Pattern)
-            Assert-True $match.Success ("The {0} quick-install example is missing." -f $example.Shell)
-            $commandLine = $match.Groups['body'].Value.Trim()
-            $commandMatch = [regex]::Match($commandLine, '^(?<host>powershell)(?<flags>.*?)\s+-Command (?<quote>["''])(?<command>.*)\k<quote>$')
-            Assert-True $commandMatch.Success ("The {0} example must run a PowerShell command." -f $example.Shell)
-            Assert-True ($commandMatch.Groups['flags'].Value -match '-NoProfile') ("The {0} example changed PowerShell profile selection." -f $example.Shell)
-            Assert-True ($commandMatch.Groups['flags'].Value -match '-ExecutionPolicy Bypass') ("The {0} example changed the bootstrap execution policy." -f $example.Shell)
-            if ($example.Shell -eq 'PowerShell') {
-                Assert-True ($commandMatch.Groups['quote'].Value -eq "'") 'The PowerShell example must quote its command without expanding variables in the caller shell.'
-            }
-            else {
-                Assert-True ($commandMatch.Groups['quote'].Value -eq '"') 'The Command Prompt example must use Windows command-line quoting.'
-            }
-
-            $command = $commandMatch.Groups['command'].Value
-            if ($commandMatch.Groups['quote'].Value -eq "'") { $command = $command.Replace("''", "'") }
-            Assert-True ($command -match 'Invoke-WebRequest\s+-Uri \$u\s+-UseBasicParsing\s+-OutFile \$p') ("The {0} example must download the bootstrap to a file." -f $example.Shell)
-            Assert-True ($command -match 'Get-FileHash\s+-LiteralPath \$p\s+-Algorithm SHA256') ("The {0} example must check the downloaded file's SHA-256." -f $example.Shell)
-            Assert-True ($command -match '& \$p') ("The {0} example must execute the verified file path." -f $example.Shell)
-            Assert-True ($command -notmatch '(?i)\|\s*iex|Invoke-Expression') ("The {0} example contains an unverified expression-execution path." -f $example.Shell)
-            Assert-True ($command -match 'Recovery from PowerShell: git clone https://github\.com/mytech-today-now/professional-video-downloader\.git; Set-Location professional-video-downloader; \.\\install\.bat') ("The {0} example is missing its manual recovery path." -f $example.Shell)
-
-            $pinMatch = [regex]::Match($command, '\$h=''(?<sha>[A-Fa-f0-9]{64})''')
-            Assert-True $pinMatch.Success ("The {0} example is missing its 64-character SHA-256 pin." -f $example.Shell)
-            $urlMatch = [regex]::Match($command, "\`$u='(?<url>[^']+/v[^/']+/install-bootstrap\.ps1)'")
-            Assert-True $urlMatch.Success ("The {0} example is missing its version-tagged bootstrap URL." -f $example.Shell)
-            Assert-True ($urlMatch.Groups['url'].Value -match '/v1\.0\.0/install-bootstrap\.ps1$') ("The {0} example changed the currently documented release tag." -f $example.Shell)
-            if ($null -eq $readmePin) {
-                $readmePin = $pinMatch.Groups['sha'].Value.ToLowerInvariant()
-                $readmeUrl = $urlMatch.Groups['url'].Value
-            }
-            else {
-                Assert-True ($pinMatch.Groups['sha'].Value.ToLowerInvariant() -eq $readmePin) 'The Windows quick-install examples have different SHA-256 pins.'
-                Assert-True ($urlMatch.Groups['url'].Value -eq $readmeUrl) 'The Windows quick-install examples use different release URLs.'
-            }
-
-            $validScript = "Set-Content -LiteralPath '{0}' -Value 'executed' -Encoding Ascii" -f $markerPath
-            $tamperedScript = "Set-Content -LiteralPath '{0}' -Value 'tampered bytes executed' -Encoding Ascii" -f $markerPath
-            Set-Content -LiteralPath $validFixture -Value $validScript -Encoding Ascii
-            Set-Content -LiteralPath $tamperedFixture -Value $tamperedScript -Encoding Ascii
-            $fixtureHash = (Get-FileHash -LiteralPath $validFixture -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
-            $validCommand = $command.Replace($pinMatch.Groups['sha'].Value, $fixtureHash)
-
-            $script:ReadmeBootstrapFixturePath = $validFixture
-            $script:ReadmeBootstrapDownloadCount = 0
-            Remove-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
-            & ([scriptblock]::Create($validCommand))
-            Assert-True (Test-Path -LiteralPath $markerPath -PathType Leaf) ("The {0} example did not execute valid fixture bytes." -f $example.Shell)
-            Assert-True ($script:ReadmeBootstrapDownloadCount -eq 1) ("The {0} example did not fetch the valid fixture exactly once." -f $example.Shell)
-
-            $script:ReadmeBootstrapFixturePath = $tamperedFixture
-            $script:ReadmeBootstrapDownloadCount = 0
-            Remove-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
-            $tamperedError = ''
-            try { & ([scriptblock]::Create($validCommand)) } catch { $tamperedError = $_.Exception.Message }
-            Assert-True ($tamperedError -match 'SHA-256|verification failed') ("The {0} example did not reject tampered fixture bytes." -f $example.Shell)
-            Assert-True (-not (Test-Path -LiteralPath $markerPath)) ("The {0} example executed tampered bytes." -f $example.Shell)
-            Assert-True ($script:ReadmeBootstrapDownloadCount -eq 1) ("The {0} example did not download the tampered fixture exactly once." -f $example.Shell)
-
-            $script:ReadmeBootstrapFixturePath = $validFixture
-            $script:ReadmeBootstrapDownloadCount = 0
-            Remove-Item -LiteralPath $markerPath -Force -ErrorAction SilentlyContinue
-            $missingPinCommand = $validCommand.Replace($fixtureHash, '')
-            $missingPinError = ''
-            try { & ([scriptblock]::Create($missingPinCommand)) } catch { $missingPinError = $_.Exception.Message }
-            Assert-True ($missingPinError -match 'missing or malformed') ("The {0} example did not reject a missing pin." -f $example.Shell)
-            Assert-True (-not (Test-Path -LiteralPath $markerPath)) ("The {0} example executed bytes with a missing pin." -f $example.Shell)
-            Assert-True ($script:ReadmeBootstrapDownloadCount -eq 0) ("The {0} example downloaded bytes before validating the pin." -f $example.Shell)
-        }
-
-        $rollbackPinMatch = [regex]::Match($readme, '\$expectedSha256 = ''(?<sha>[A-Fa-f0-9]{64})''')
-        Assert-True $rollbackPinMatch.Success 'The rollback procedure is missing its separately retained SHA-256 pin.'
-        Assert-True ($rollbackPinMatch.Groups['sha'].Value.ToLowerInvariant() -eq $readmePin) 'The rollback procedure and quick-install pin have drifted.'
-    }
-    finally {
-        Remove-Item function:\Invoke-WebRequest -ErrorAction SilentlyContinue
-        $script:ReadmeBootstrapFixturePath = $null
-        $script:ReadmeBootstrapDownloadCount = 0
-        Remove-TestWorkspace -Path $workspace
-    }
+function Invoke-ReadmeInstallRouteScenario {
+    $readme = Get-FileText -Path (Join-Path $RootPath 'README.md')
+    Assert-True ($readme -match [regex]::Escape('git clone https://github.com/mytech-today-now/professional-video-downloader.git')) 'README does not provide the repository clone command.'
+    Assert-True ($readme -match [regex]::Escape('Set-Location professional-video-downloader')) 'README does not provide the Windows clone-directory command.'
+    Assert-True ($readme -match [regex]::Escape('.\install.bat')) 'README does not provide the Windows installer command.'
+    Assert-True ($readme -match [regex]::Escape('chmod +x ./install.sh')) 'README does not provide the POSIX installer command.'
+    Assert-True ($readme -match [regex]::Escape('./install.sh')) 'README does not provide the POSIX installer launch command.'
+    Assert-True ($readme -notmatch 'raw\.githubusercontent\.com/mytech-today-now/professional-video-downloader/.*/install-bootstrap\.ps1') 'README still directs users to fetch a remote bootstrap script.'
+    Assert-True ($readme -notmatch 'Invoke-WebRequest\s+-Uri\s+\$u') 'README still contains a remote bootstrap download command.'
+    Assert-True ($readme -notmatch '(?i)\|\s*iex|Invoke-Expression') 'README still contains an expression-execution path.'
 }
 
-if ($ReadmeBootstrapIntegrityOnly) {
-    Write-Step 'Integration/security: README PowerShell and Command Prompt quick installs reject unverified bootstrap bytes'
-    Invoke-ReadmeBootstrapIntegrityScenarios
-    Write-Host '[PASS] README bootstrap integrity validation passed.' -ForegroundColor Green
+if ($ReadmeInstallInstructionsOnly) {
+    Write-Step 'Integration/security: README clone install routes avoid remote bootstrap execution'
+    Invoke-ReadmeInstallRouteScenario
+    Write-Host '[PASS] README install instructions validation passed.' -ForegroundColor Green
     return
 }
 
 Write-Step 'Positive: verified bootstrap installs Chocolatey and refreshes PATH'
 Invoke-PositiveScenario
 
-Write-Step 'Integration/security: README PowerShell and Command Prompt quick installs reject unverified bootstrap bytes'
-Invoke-ReadmeBootstrapIntegrityScenarios
+Write-Step 'Integration/security: README clone install routes avoid remote bootstrap execution'
+Invoke-ReadmeInstallRouteScenario
 
 Write-Step 'Negative: hash mismatch fails closed'
 Invoke-HashMismatchScenario

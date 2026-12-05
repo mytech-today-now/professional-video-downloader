@@ -27,7 +27,10 @@ Import-Module $pesterModule.Path -Force
 $pesterVersion = (Get-Module Pester).Version
 
 if ($pesterVersion.Major -ge 5) {
-    Invoke-Pester -Path $testPath -EnableExit
+    $pesterConfiguration = New-PesterConfiguration
+    $pesterConfiguration.Run.Path = $testPath
+    $pesterConfiguration.Run.Exit = $true
+    Invoke-Pester -Configuration $pesterConfiguration
 }
 else {
     Invoke-Pester -Script @{

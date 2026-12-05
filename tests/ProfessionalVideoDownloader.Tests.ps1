@@ -4,6 +4,7 @@ param(
     [string]$RootPath
 )
 
+BeforeAll {
 Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 
@@ -798,10 +799,10 @@ function Assert-StaticMetadata {
     Assert-True ($bootstrap -match [regex]::Escape('Get-ProjectVersion -RootPath $SourceDir')) 'Bootstrap does not read VERSION at runtime.'
     Assert-True ($batch -match [regex]::Escape('Professional Video Downloader v%APP_VERSION% - Setup')) 'Batch installer banner does not use the shared version placeholder.'
     Assert-True ($shell -match [regex]::Escape('Professional Video Downloader v${APP_VERSION} - Setup')) 'POSIX installer banner does not use the shared version placeholder.'
-    Assert-True ($readme -match [regex]::Escape("https://raw.githubusercontent.com/mytech-today-now/professional-video-downloader/v$version/install-bootstrap.ps1")) 'README install example is not pinned to the current release tag.'
-    Assert-True ($readme -notmatch 'refs/heads/main') 'README still references the moving main branch in the install example.'
-    $quickInstallExampleCount = [regex]::Matches($readme, [regex]::Escape('powershell -NoProfile -ExecutionPolicy Bypass -Command')).Count
-    Assert-True ($quickInstallExampleCount -ge 2) 'README must retain both Windows PowerShell and Command Prompt install examples.'
+    Assert-True ($readme -match [regex]::Escape('git clone https://github.com/mytech-today-now/professional-video-downloader.git')) 'README does not provide the repository clone command.'
+    Assert-True ($readme -match [regex]::Escape('.\install.bat')) 'README does not provide the Windows installer command.'
+    Assert-True ($readme -match [regex]::Escape('chmod +x ./install.sh')) 'README does not provide the POSIX installer command.'
+    Assert-True ($readme -notmatch 'raw\.githubusercontent\.com/mytech-today-now/professional-video-downloader/v[^/]+/install-bootstrap\.ps1') 'README points the installer example at an unverified release tag.'
     Assert-True ($readme -match [regex]::Escape('%ProgramFiles%\myTech.Today\professional-video-downloader')) 'README does not document the Windows machine-wide install root.'
     Assert-True ($readme -match [regex]::Escape('%ProgramData%\Microsoft\Windows\Start Menu\Programs\myTech.Today')) 'README does not document the machine-wide Start Menu shortcut path.'
     Assert-True ($readme -match [regex]::Escape('/Applications/mytech-today/professional-video-downloader/')) 'README does not document the macOS install root.'
@@ -811,6 +812,8 @@ function Assert-StaticMetadata {
     Assert-True ($bootstrap -match [regex]::Escape("Arguments @('-U')")) "Bootstrap does not invoke the self-updater with exactly -U."
     Assert-True ($shell -match [regex]::Escape('-U; then')) "POSIX installer does not invoke yt-dlp with exactly -U."
     Assert-True ($readme -match 'yt-dlp -U') "README does not document unconditional yt-dlp self-update."
+}
+
 }
 
 Describe 'Downloader helpers' {

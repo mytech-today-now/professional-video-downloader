@@ -2,19 +2,21 @@
 
 <#
 .SYNOPSIS
-    Professional Video Downloader — a yt-dlp wrapper supporting 1,800+ sites.
+    PowerShell command-line wrapper around yt-dlp for downloading media from URLs.
 
 .PARAMETER SkipYtDlpLatestReleaseCheck
     Deprecated compatibility switch. yt-dlp -U still runs for every invocation.
 
 .DESCRIPTION
-    Robust, user-friendly PowerShell wrapper around yt-dlp. Accepts any well-formed
-    http(s) URL and lets yt-dlp's extractor registry decide what it can extract.
-    A curated platform registry drives friendly platform detection and advisory
-    warnings (DRM-protected services, cookie-gated content, region-locked content,
-    NSFW). Supports audio-only extraction, optional playlist/channel mode, and
-    cookie passthrough for login-gated content.
+    Accepts one or more well-formed http(s) URLs and delegates media extraction
+    to yt-dlp. Site support depends on yt-dlp's current extractors and the target
+    content. A local platform registry provides detection and advisory notes for
+    DRM-protected, cookie-gated, region-locked, and NSFW content. It does not
+    determine what yt-dlp can extract. Supports audio-only extraction, optional
+    playlist/channel mode, and browser-cookie passthrough for login-gated content.
 
+    The examples below identify entries in the local guidance registry; they do
+    not guarantee yt-dlp support for any URL.
     Known categories (non-exhaustive):
       Video        : YouTube (incl. Shorts, Playlists, Channels), Vimeo, Dailymotion,
                      Twitch (streams/VODs/clips), Facebook/Meta, Instagram, TikTok,
@@ -27,14 +29,13 @@
                      see DRM note below).
       News & Media : CNN, BBC, NBC, ABC, CBS, Al Jazeera, New York Times, Reuters,
                      ARD, ZDF, France TV, TF1.
-      Music/Audio  : SoundCloud, Bandcamp, Vevo, Spotify (metadata only — DRM),
-                     Apple Music (previews only — DRM).
+      Music/Audio  : SoundCloud, Bandcamp, Vevo, Spotify (metadata only, DRM),
+                     Apple Music (previews only, DRM).
       Education    : TED, Coursera, Udemy, Khan Academy.
       Other        : 9GAG, Imgur, Tumblr, Pinterest, LinkedIn, VK, Rutube, Newgrounds.
 
 .NOTES
-    Version: 1.0.0   # Single source of truth: VERSION file.
-    Author: Built as a world-class automation solution.
+    Version: 1.0.1   # Single source of truth: VERSION file.
 
     Prerequisite: yt-dlp must be installed and available in PATH.
         winget install yt-dlp      (or)   choco install yt-dlp
@@ -51,8 +52,8 @@
     downloads from those services will almost always fail. This is a fundamental
     DRM limitation, not a script bug.
 
-    Cloudflare anti-bot challenge (HTTP 403): some sites — particularly those
-    handled by yt-dlp's generic extractor — sit behind Cloudflare. The script
+    Cloudflare anti-bot challenge (HTTP 403): some sites, particularly those
+    handled by yt-dlp's generic extractor, sit behind Cloudflare. The script
     auto-detects the failure and transparently retries once with browser TLS
     impersonation (yt-dlp's --impersonate / --extractor-args impersonate). Use
     -Impersonate to enable this from the first attempt. Requires a recent yt-dlp
@@ -71,7 +72,7 @@
     PowerShell tokenization caveat: a bare URL containing '&' (e.g. YouTube
     'watch?v=X&t=10') must be quoted on the command line because PowerShell
     treats '&' as the call operator. Paste the raw URL, not Markdown link text.
-    URLs with '#fragments' are fine unquoted —
+    URLs with '#fragments' are fine unquoted;
     PowerShell strips the fragment, which yt-dlp ignores anyway.
 
 .EXAMPLE
@@ -446,16 +447,16 @@ $PlatformRegistry = @(
     [pscustomobject]@{ Pattern = '//(www\.)?drtuber\.com';                                       Name = 'DrTuber';            Category = 'Adult';     Note = 'NSFW' }
     [pscustomobject]@{ Pattern = '//(www\.)?sunporno\.com';                                      Name = 'SunPorno';           Category = 'Adult';     Note = 'NSFW' }
 
-    # --- Streaming / TV (mostly DRM-protected — see DRM note) ---
-    [pscustomobject]@{ Pattern = '//(www\.)?netflix\.com';                                       Name = 'Netflix';            Category = 'Streaming'; Note = 'DRM (Widevine) — yt-dlp cannot decrypt. Downloads will almost certainly fail.' }
-    [pscustomobject]@{ Pattern = '//(www\.)?disneyplus\.com';                                    Name = 'Disney+';            Category = 'Streaming'; Note = 'DRM (Widevine) — yt-dlp cannot decrypt. Downloads will almost certainly fail.' }
-    [pscustomobject]@{ Pattern = '//(www\.)?hulu\.com';                                          Name = 'Hulu';               Category = 'Streaming'; Note = 'DRM (Widevine) — yt-dlp cannot decrypt.' }
-    [pscustomobject]@{ Pattern = '//(www\.)?(primevideo\.com)|//(www\.)?amazon\.[a-z.]+/.*gp/video'; Name = 'Amazon Prime Video'; Category = 'Streaming'; Note = 'DRM (Widevine) — yt-dlp cannot decrypt.' }
-    [pscustomobject]@{ Pattern = '//(www\.)?paramountplus\.com';                                 Name = 'Paramount+';         Category = 'Streaming'; Note = 'DRM (Widevine) — yt-dlp cannot decrypt.' }
-    [pscustomobject]@{ Pattern = '//(www\.)?discoveryplus\.com';                                 Name = 'Discovery+';         Category = 'Streaming'; Note = 'DRM (Widevine) — yt-dlp cannot decrypt.' }
+    # --- Streaming / TV (mostly DRM-protected, see DRM note) ---
+    [pscustomobject]@{ Pattern = '//(www\.)?netflix\.com';                                       Name = 'Netflix';            Category = 'Streaming'; Note = 'DRM (Widevine): yt-dlp cannot decrypt. Downloads will almost certainly fail.' }
+    [pscustomobject]@{ Pattern = '//(www\.)?disneyplus\.com';                                    Name = 'Disney+';            Category = 'Streaming'; Note = 'DRM (Widevine): yt-dlp cannot decrypt. Downloads will almost certainly fail.' }
+    [pscustomobject]@{ Pattern = '//(www\.)?hulu\.com';                                          Name = 'Hulu';               Category = 'Streaming'; Note = 'DRM (Widevine): yt-dlp cannot decrypt.' }
+    [pscustomobject]@{ Pattern = '//(www\.)?(primevideo\.com)|//(www\.)?amazon\.[a-z.]+/.*gp/video'; Name = 'Amazon Prime Video'; Category = 'Streaming'; Note = 'DRM (Widevine): yt-dlp cannot decrypt.' }
+    [pscustomobject]@{ Pattern = '//(www\.)?paramountplus\.com';                                 Name = 'Paramount+';         Category = 'Streaming'; Note = 'DRM (Widevine): yt-dlp cannot decrypt.' }
+    [pscustomobject]@{ Pattern = '//(www\.)?discoveryplus\.com';                                 Name = 'Discovery+';         Category = 'Streaming'; Note = 'DRM (Widevine): yt-dlp cannot decrypt.' }
     [pscustomobject]@{ Pattern = '//(www\.|beta\.)?crunchyroll\.com';                            Name = 'Crunchyroll';        Category = 'Streaming'; Note = 'DRM-protected for paid content; free episodes sometimes work. Cookies often required.' }
     [pscustomobject]@{ Pattern = '//(www\.)?funimation\.com';                                    Name = 'Funimation';         Category = 'Streaming'; Note = 'Merged into Crunchyroll. DRM-protected.' }
-    [pscustomobject]@{ Pattern = '//tv\.apple\.com|//(www\.)?appletv\.com';                      Name = 'Apple TV+';          Category = 'Streaming'; Note = 'DRM (FairPlay/Widevine) — yt-dlp cannot decrypt.' }
+    [pscustomobject]@{ Pattern = '//tv\.apple\.com|//(www\.)?appletv\.com';                      Name = 'Apple TV+';          Category = 'Streaming'; Note = 'DRM (FairPlay/Widevine): yt-dlp cannot decrypt.' }
 
     # --- News & Media ---
     [pscustomobject]@{ Pattern = '//(www\.|edition\.|us\.|money\.)?cnn\.com';                    Name = 'CNN';                Category = 'News';      Note = '' }
@@ -965,7 +966,7 @@ function Get-PlatformInfo {
     return [pscustomobject]@{
         Name     = 'Generic / Unknown'
         Category = 'Unknown'
-        Note     = 'Not in the curated registry. yt-dlp supports 1,800+ sites — the download may still succeed.'
+        Note     = 'Not in the local guidance registry. yt-dlp may still support the URL; success depends on its current extractors and the target content.'
         IsKnown  = $false
     }
 }
@@ -1479,7 +1480,7 @@ foreach ($currentUrl in $urlList) {
             platform = $platformInfo.Name
         }
 
-        # First attempt — honors caller-supplied flags as-is.
+        # First attempt honors caller-supplied flags as-is.
         $firstAttemptImpersonate = if ($Impersonate) { $DefaultImpersonateTarget } else { '' }
         $ytDlpArgs = Build-YtDlpArgumentList `
             -TargetUrl          $currentUrl `
